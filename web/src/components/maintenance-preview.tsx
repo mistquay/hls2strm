@@ -98,6 +98,8 @@ export function MaintenancePreview({
     }
   }, [job?.id, job?.status, preview, queryClient]);
   const restoring = job?.kind.includes("restore");
+  const reconciling = request?.action === "reconcile";
+  const title = restoring ? "回收恢复" : reconciling ? "同步失效记录" : "媒体清理";
   const ready =
     preview &&
     job?.status === "done" &&
@@ -107,7 +109,7 @@ export function MaintenancePreview({
     if (!job) return;
     if (
       !(await ask(
-        restoring ? "确认恢复回收文件" : "确认执行媒体清理",
+        restoring ? "确认恢复回收文件" : reconciling ? "确认同步失效记录" : "确认执行媒体清理",
         <>
           <p>
             按当前固定预览处理 {fmtNum(job.state.eligible)}{" "}
@@ -119,12 +121,12 @@ export function MaintenancePreview({
                 {request.action === "resources"
                   ? `资源类型：${request.resource_types.map((k) => resourceNames[k]).join("、")}`
                   : request.action === "reconcile"
-                    ? "仅清理缺失记录"
+                    ? "仅移除失效输出记录，不删除磁盘文件"
                     : request.action === "unavailable"
                       ? "归档无可用源影片及清退残留"
                     : "删除影片副本"}
                 ；作用范围：
-                {request.scope === "global" ? "所有库的当前影片版本" : "选定库"}
+                {request.scope === "global" ? "所有库的当前影片版本" : reconciling ? "所选记录所在的库" : "选定库"}
                 。
               </p>
               {request.action !== "reconcile" && <p>
@@ -148,7 +150,7 @@ export function MaintenancePreview({
         </>,
         {
           danger: !restoring,
-          confirmText: restoring ? "确认恢复" : "按预览执行",
+          confirmText: restoring ? "确认恢复" : reconciling ? "按预览同步记录" : "按预览执行",
         },
       ))
     )
@@ -179,7 +181,7 @@ export function MaintenancePreview({
   return (
     <TaskPreviewFrame
       embedded={embedded}
-      title={`${restoring ? "回收恢复" : "媒体清理"} · 任务 #${jobId}`}
+      title={`${title} · 任务 #${jobId}`}
       className="max-w-5xl"
       footer={
         <>
@@ -240,7 +242,7 @@ export function MaintenancePreview({
               }
               onClick={apply}
             >
-              {restoring ? "确认恢复" : "确认执行"}
+              {restoring ? "确认恢复" : reconciling ? "确认同步记录" : "确认执行"}
             </Button>
           )}
           {job?.state.apply_job_id && (
@@ -254,7 +256,7 @@ export function MaintenancePreview({
       <div className="space-y-3 text-sm">
         {result.error && <p className="text-err">{result.error.message}</p>}
         <p>
-          {job?.name} ·{" "}
+          {reconciling ? "同步预览" : job?.name} ·{" "}
           {job ? maintenanceStatus[job.status] || job.status : "读取中"}{" "}
           {job?.state.partial_failure && <b className="text-err">有失败项</b>}
         </p>
@@ -266,31 +268,27 @@ export function MaintenancePreview({
         </p>}
         {request && (
           <div className="rounded border border-line p-3">
-            <p>
-              资料：
-              {request.query.source === "effective"
-                ? "NFO 优先、源站补缺"
-                : "可信 NFO"}
-              ；
-              {request.action === "resources"
-                ? `资源清理（额外剧照保留 ${request.keep_extra} 张）`
-                : request.action === "remove"
-                  ? "整片清理"
-                  : request.action === "unavailable"
-                    ? "无可用源归档（按本地策略，未探测播放）"
-                  : "缺失记录核对"}
-              ；{request.scope === "global" ? "全局范围" : "指定库范围"}。
-            </p>
-            {request.action === "unavailable" && <>
-              <p className="break-all">归档目录：{job?.state.archive_root || "核查中"}；不自动过期。保留有可用源影片 {fmtNum(job?.state.kept || 0)} 部；未识别目录 {fmtNum(job?.state.unknown || 0)} 个，不会处理。</p>
-              <p>范围包括所选库的外部整理目录和收件区；确认前核对文件清单及所有跳过原因。</p>
+            {reconciling ? <>
+              <p>{request.scope === "global" ? "检查所有库中的该版本影片" : "仅处理所选记录所在的库"}。{request.stop_collection ? "同步后停止在该范围重新收录。" : "以后仍可重新收录。"}</p>
+              {ready ? <p>可同步 {fmtNum(job?.state.eligible || 0)} 组失效记录，跳过 {fmtNum(job?.state.skipped || 0)} 组。不删除磁盘文件。</p> :
+                <p>{job?.status === "running" ? "正在核对失效记录。" : "预览尚不可执行。"}此步骤不删除磁盘文件。</p>}
+            </> : <>
+              <p>
+                资料：{request.query.source === "effective" ? "NFO 优先、源站补缺" : "可信 NFO"}；
+                {request.action === "resources"
+                  ? `资源清理（额外剧照保留 ${request.keep_extra} 张）`
+                  : request.action === "remove" ? "整片清理" : "无可用源归档（按本地策略，未探测播放）"}
+                ；{request.scope === "global" ? "全局范围" : "指定库范围"}。
+              </p>
+              {request.action === "unavailable" && <>
+                <p className="break-all">归档目录：{job?.state.archive_root || "核查中"}；不自动过期。保留有可用源影片 {fmtNum(job?.state.kept || 0)} 部；未识别目录 {fmtNum(job?.state.unknown || 0)} 个，不会处理。</p>
+                <p>范围包括所选库的外部整理目录和收件区；确认前核对文件清单及所有跳过原因。</p>
+              </>}
+              <p>
+                预览包含 {fmtNum(job?.state.eligible)} 个可执行组、{fmtNum(job?.state.files)} 个文件，
+                {fmtBytes(job?.state.bytes || 0)}。跳过 {fmtNum(job?.state.skipped || 0)} 组。
+              </p>
             </>}
-            <p>
-              预览包含 {fmtNum(job?.state.eligible)} 个可执行组、
-              {fmtNum(job?.state.files)} 个文件，
-              {fmtBytes(job?.state.bytes || 0)}。跳过{" "}
-              {fmtNum(job?.state.skipped || 0)} 组。
-            </p>
             <details>
               <summary className="cursor-pointer">本次筛选条件</summary>
               <pre className="whitespace-pre-wrap break-all text-xs">
@@ -327,9 +325,9 @@ export function MaintenancePreview({
           <thead>
             <tr>
               <Th className="w-[30%]">影片 / 命中资料</Th>
-              <Th className="w-[40%]">范围</Th>
+              <Th className={reconciling ? "w-[52%]" : "w-[40%]"}>范围</Th>
               <Th className="w-[18%]">状态</Th>
-              <Th className="w-[12%]">清单</Th>
+              {!reconciling && <Th className="w-[12%]">清单</Th>}
             </tr>
           </thead>
           <tbody>
@@ -371,7 +369,7 @@ export function MaintenancePreview({
                     <p className="max-w-xs text-xs text-err">{item.error}</p>
                   )}
                 </Td>
-                <Td>
+                {!reconciling && <Td>
                   <Button
                     size="sm"
                     onClick={() =>
@@ -380,12 +378,12 @@ export function MaintenancePreview({
                   >
                     查看文件
                   </Button>
-                </Td>
+                </Td>}
               </tr>
             ))}
           </tbody>
         </Table>
-        {files && <Files id={files} />}
+        {!reconciling && files && <Files id={files} />}
         <div className="flex items-center gap-2">
           <Button disabled={!page} onClick={() => setPage(page - 1)}>
             上一页
@@ -402,7 +400,7 @@ export function MaintenancePreview({
           </Button>
         </div>
         <p className="text-xs text-muted">
-          取消只停止后续项。清理前和清理中的资料、目录或文件变化会导致该组跳过或失败，不会自动扩大范围。清理后重新扫描更新空间统计。
+          {reconciling ? "同步前会再次复核。若找到副本或目录有变化，受影响的记录会跳过或报错，不会扩大范围。" : "取消只停止后续项。清理前和清理中的资料、目录或文件变化会导致该组跳过或失败，不会自动扩大范围。清理后重新扫描更新空间统计。"}
         </p>
       </div>
     </TaskPreviewFrame>

@@ -1653,6 +1653,19 @@ class Database:
     JOB_FILTERS = {  # 任务列表的状态筛选
         "active": "status IN ('running', 'paused')",
         "problem": "(status='cancelled' OR COALESCE(json_extract(state, '$.partial_failure'), 0)=1)",
+        "review": """status='done' AND COALESCE(json_extract(state, '$.partial_failure'), 0)=0
+            AND COALESCE(json_extract(state, '$.apply_job_id'), 0)=0 AND json_extract(state, '$.preview_token')!=''
+            AND CASE kind
+                WHEN 'preview' THEN CASE json_extract(params, '$.operation.kind')
+                    WHEN 'selection' THEN json_extract(state, '$._preview.counts.tasks')>0
+                    WHEN 'dedupe' THEN json_extract(state, '$._preview.counts.selected_groups')>0
+                    ELSE 1 END
+                WHEN 'tidy' THEN json_extract(params, '$.apply')=0 AND json_extract(state, '$.orphans')>0
+                WHEN 'storage_scan' THEN 1
+                WHEN 'maintenance_preview' THEN json_extract(state, '$.ready')=1 AND json_extract(state, '$.eligible')>0
+                WHEN 'maintenance_restore_preview' THEN json_extract(state, '$.ready')=1 AND json_extract(state, '$.eligible')>0
+                WHEN 'metadata_preview' THEN json_extract(state, '$.ready')=1 AND json_extract(state, '$.eligible')>0
+                ELSE 0 END""",
         "done": "status='done' AND COALESCE(json_extract(state, '$.partial_failure'), 0)=0",
     }
 

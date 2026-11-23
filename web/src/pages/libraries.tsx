@@ -22,12 +22,7 @@ import { subState } from "./overview";
 const TRASH_DIR = ".hls2strm-trash";
 
 export default function Libraries() {
-  return (
-    <>
-      <LibrariesPanel />
-      <SubscriptionsPanel />
-    </>
-  );
+  return <LibrariesPanel />;
 }
 
 // ---- 输出库 ----
@@ -65,7 +60,7 @@ function LibrariesPanel() {
             <Plus />
             新建输出库
           </Button>
-          <Button size="sm" onClick={() => navigate("schedules")}>定时任务</Button>
+          <Button size="sm" onClick={() => navigate("subscriptions")}>订阅</Button>
           <ConfigTransfer />
           <Button size="sm" onClick={() => navigate("maintenance")}>媒体库管理</Button>
         </>
@@ -135,7 +130,7 @@ function LibrariesPanel() {
                   </div>
                 )}
               </Td>
-              <Td className="text-right">{l.subscriptions}</Td>
+              <Td className="text-right"><Button size="sm" variant="quiet" onClick={() => navigate("subscriptions", {library: String(l.id)})} aria-label={`查看 ${l.name} 的订阅`}>{l.subscriptions}</Button></Td>
               <Td className="whitespace-nowrap text-right">
                 <Button size="sm" variant="ghost" onClick={() => setEditing(l)}>
                   <Pencil />
@@ -352,7 +347,7 @@ function subGroup(sub: Subscription): string {
   return sub.initialized ? "scheduled" : "uninitialized";
 }
 
-function SubscriptionsPanel() {
+export function SubscriptionsPanel() {
   const subscriptionsQuery = useSubscriptions(true);
   const subs = subscriptionsQuery.data ?? [];
   const { data: libs = [] } = useLibraries();
@@ -361,9 +356,9 @@ function SubscriptionsPanel() {
   const meta = useMeta();
   const run = useRun();
   const [editing, setEditing] = useState<Subscription | "new" | null>(null);
-  const [filter, setFilter] = useState({ q: "", site: "", library: "", state: "" });
   const done = { invalidate: [["subscriptions"], ["schedules"], ["status"], ["jobs"]] };
   const { params } = useRoute();
+  const filter = { q: params.get("q") || "", site: params.get("site") || "", library: params.get("library") || "", state: params.get("state") || "" };
   const selected = params.get("subscription");
   useEffect(() => {
     const sub = subscriptionsQuery.data?.find(s => String(s.id) === selected);
@@ -378,36 +373,40 @@ function SubscriptionsPanel() {
     (!filter.q || sub.name.toLowerCase().includes(filter.q.toLowerCase()) || sub.source.includes(filter.q))
     && (!filter.site || sub.site === filter.site)
     && (!filter.library || String(sub.library_id) === filter.library)
-    && (!filter.state || (filter.state === "site_off" ? siteOff(sub.site) : subGroup(sub) === filter.state)));
-  const set = (k: keyof typeof filter) => (e: { target: { value: string } }) => setFilter({ ...filter, [k]: e.target.value });
+    && (!filter.state || (filter.state === "site_off" ? siteOff(sub.site)
+      : subGroup(sub) === filter.state && (filter.state !== "uninitialized" || !siteOff(sub.site)))));
+  const set = (k: keyof typeof filter) => (e: { target: { value: string } }) => {
+    const next = new URLSearchParams(params);
+    if (e.target.value) next.set(k, e.target.value); else next.delete(k);
+    replaceParams(next);
+  };
 
   return (
     <Panel
-      title="订阅"
+      title="订阅来源"
       actions={
-        <Button size="sm" variant="primary" onClick={() => setEditing("new")}>
-          <Plus />
-          新建订阅
-        </Button>
+        <><Button size="sm" variant="primary" onClick={() => setEditing("new")}><Plus />新建订阅</Button>
+          <Button size="sm" onClick={() => navigate("schedules", {kind: "subscription"})}>管理执行计划</Button></>
       }
       bodyClassName="px-4 py-0"
     >
+      <p className="pt-3 text-sm text-muted">订阅指定抓取来源和输出库；计划时间与执行历史在「定时任务」查看。</p>
       <div className="flex flex-wrap items-center gap-2 py-3">
-        <Input className="w-48" placeholder="名称或来源" value={filter.q} onChange={set("q")} />
-        <Select value={filter.site} onChange={set("site")}>
+        <Input className="w-48" placeholder="名称或来源" aria-label="搜索订阅" value={filter.q} onChange={set("q")} />
+        <Select aria-label="订阅站点" value={filter.site} onChange={set("site")}>
           <option value="">全部站点</option>
           {Object.entries(meta.sites).map(([key, s]) => <option key={key} value={key}>{s.label}{retiredSites.has(key) ? "（已清退）" : ""}</option>)}
         </Select>
-        <Select value={filter.library} onChange={set("library")}>
+        <Select aria-label="订阅输出库" value={filter.library} onChange={set("library")}>
           <option value="">全部输出库</option>
           {libs.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}
         </Select>
-        <Select value={filter.state} onChange={set("state")}>
+        <Select aria-label="订阅状态" value={filter.state} onChange={set("state")}>
           <option value="">全部状态</option>
           {Object.entries(SUB_STATES).map(([key, text]) => <option key={key} value={key}>{text}</option>)}
         </Select>
         {(filter.q || filter.site || filter.library || filter.state) && (
-          <Button size="sm" variant="ghost" onClick={() => setFilter({ q: "", site: "", library: "", state: "" })}>清除筛选</Button>
+          <Button size="sm" variant="ghost" onClick={() => replaceParams(new URLSearchParams())}>清除筛选</Button>
         )}
         <span className="ml-auto text-[13px] text-muted">{shown.length === subs.length ? `共 ${subs.length} 个` : `显示 ${shown.length} / ${subs.length} 个`}</span>
       </div>
@@ -426,7 +425,7 @@ function SubscriptionsPanel() {
           </tr>
         </thead>
         <tbody>
-          {!shown.length && <EmptyRow cols={8}>{subs.length ? "没有符合筛选的订阅" : "还没有订阅"}</EmptyRow>}
+          {!!subs.length && !shown.length && <EmptyRow cols={8}>没有符合筛选的订阅</EmptyRow>}
           {shown.map(sub => {
             const st = subState(sub);
             const sortName = sub.sort ? meta.site(sub.site).sorts[sub.sort] ?? sub.sort : "";
@@ -456,14 +455,11 @@ function SubscriptionsPanel() {
                 </Td>
                 <Td className="whitespace-nowrap">
                   <Chip tone={st.tone}>{st.text}</Chip>
-                  {sub.active_job_id && (
-                    <button type="button" className="ml-1.5 text-xs text-accent hover:underline" onClick={() => navigate("jobs", { job: String(sub.active_job_id) })}>
-                      #{sub.active_job_id}
-                    </button>
-                  )}
+                  {(sub.listing_job_id || sub.active_job_id) && <button type="button" className="ml-1.5 text-xs text-accent hover:underline" onClick={() => navigate("jobs", { job: String(sub.listing_job_id || sub.active_job_id) })}>查看当前任务</button>}
                 </Td>
                 <Td className="whitespace-nowrap text-[13px] text-muted">{sub.last_run_at ? fmtTime(sub.last_run_at) : "-"}</Td>
-                <Td className="whitespace-nowrap text-[13px] text-muted">{nextSubscriptionTime(sub)}</Td>
+                <Td className="whitespace-nowrap text-[13px] text-muted"><button type="button" className="hover:text-accent hover:underline" title="查看执行计划与历史"
+                  onClick={() => navigate("schedules", {kind: "subscription", plan: `subscription:${sub.id}`})}>{nextSubscriptionTime(sub)}</button></Td>
                 <Td className="whitespace-nowrap text-right">
                   {!sub.listing_job_id && !off &&
                     (sub.initialized ? (

@@ -3,7 +3,9 @@ import { ChevronDown, ChevronRight, Save, Search, Undo2 } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { QueryNotice } from "@/components/common";
-import { navigate } from "@/lib/route";
+import { RouteTabs } from "@/components/route-tabs";
+import { routeHref, settingsCategory } from "@/lib/console-navigation";
+import { navigate, replaceParams, useRoute } from "@/lib/route";
 import { useReorder } from "@/components/use-reorder";
 import { Chip, Mono, Notice, Panel, Table, Td, Th } from "@/components/ui/data";
 import { Check, Field, Input, Select, Switch, Textarea } from "@/components/ui/form";
@@ -40,6 +42,8 @@ const GROUPS: { id: string; title: string; keys: string[]; note?: ReactNode }[] 
   { id: "play-history", title: "播放记录", keys: ["play_history_enabled", "play_history_days", "play_history_max_entries", "play_history_pending"] },
   { id: "health", title: "连通性", keys: ["health_rank", "health_samples", "health_bytes", "health_slow_kbps"], note: <>连通性检测的执行计划在 <button className="text-accent underline" onClick={() => navigate("schedules")}>定时任务</button> 管理。</> },
 ];
+
+const CATEGORIES = [["fetch", "抓取"], ["output", "输出"], ["playback", "播放与网关"], ["advanced", "高级"]] as const;
 
 const LABELS: Record<string, string> = {
   play_history_enabled:"记录播放交付",play_history_days:"播放记录保留天数",play_history_max_entries:"播放记录最大条数",play_history_pending:"播放记录待写入容量",
@@ -138,16 +142,20 @@ function showDefault(k: string, schema: SchemaProp): string {
 }
 
 export default function Settings() {
+  const { params } = useRoute();
+  const requestedGroup = GROUPS.find(group => group.id === params.get("group"));
+  const category = requestedGroup ? settingsCategory(requestedGroup.id) : CATEGORIES.find(([section]) => section === params.get("section"))?.[0] ?? "fetch";
   const qc = useQueryClient();
   const run = useRun();
   const meta = useMeta();
-  const settingsQuery = useQuery({ queryKey: ["settings"], queryFn: ({ signal }) => api.get<SettingsResponse>("/api/settings", signal), staleTime: Infinity,
+  const settingsQuery = useQuery({ queryKey: ["settings"], queryFn: ({ signal }) => api.get<SettingsResponse>("/api/settings", signal), staleTime: Infinity, refetchOnMount: "always",
     refetchInterval:q=>q.state.data?.output_sync?.job_id && ["running","paused"].includes(q.state.data.output_sync.status) ? 3000 : false });
   const data = settingsQuery.data;
   const [draft, setDraft] = useState<SettingsValues | null>(null);
   const [restored, setRestored] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [q, setQ] = useState("");
+  const [focusKey, setFocusKey] = useState("");
   const latest = useRef<{ draft: SettingsValues | null; values: SettingsValues | null }>({ draft: null, values: null });
   useEffect(() => {
     if (!data) return;
@@ -169,6 +177,14 @@ export default function Settings() {
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, [dirty]);
+  const loaded = !!data && !!draft;
+  useEffect(() => setQ(""), [params]);
+  useEffect(() => {
+    if (!loaded) return;
+    const id = focusKey ? `setting-${focusKey}` : requestedGroup ? `set-${requestedGroup.id}` : "";
+    if (id) document.getElementById(id)?.scrollIntoView({ block: "nearest" });
+    if (focusKey) setFocusKey("");
+  }, [category, loaded, focusKey, requestedGroup]);
   if (!data || !draft) return <QueryNotice query={settingsQuery} label="设置" />;
 
   const changed = Object.keys(draft).filter(k => !same(draft[k], data.values[k]));
@@ -187,7 +203,8 @@ export default function Settings() {
     if (k === "sites") return matchSites.length > 0 || "站点 镜像 域名 线路 限速 并发 解题".includes(needle);
     return [label(k), k, data.schema[k]?.description ?? ""].join(" ").toLowerCase().includes(needle);
   };
-  const groups = GROUPS.map(g => ({ ...g, keys: g.keys.filter(k => data.schema[k] && matches(k)) })).filter(g => g.keys.length);
+  const groups = GROUPS.filter(group => needle || settingsCategory(group.id) === category)
+    .map(g => ({ ...g, keys: g.keys.filter(k => data.schema[k] && matches(k)) })).filter(g => g.keys.length);
 
   const save = async () => {
     const patch = Object.fromEntries(changed.map(k => [k, draft[k]]));
@@ -197,11 +214,16 @@ export default function Settings() {
       } catch (e) {
         const found = fieldErrors((e as Error).message);
         setErrors(found);
-        const first = GROUPS.flatMap(g => g.keys).find(k => found[k]);
-        if (first) document.getElementById(`setting-${first}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+        const group = GROUPS.find(entry => entry.keys.some(key => found[key]));
+        if (group) {
+          setQ("");
+          replaceParams(new URLSearchParams({section: settingsCategory(group.id), group: group.id}));
+          setFocusKey(group.keys.find(key => found[key])!);
+        }
         throw Object.keys(found).length ? new Error(Object.entries(found).map(([k, msg]) => `${label(k)}：${msg}`).join("；")) : e;
       }
-    }, { success: "服务设置已保存，已有输出的同步状态见下方", invalidate: [["status"], ["meta"]] });
+    }, { success: response => response.output_sync && response.output_sync.revision !== data.output_sync?.revision
+      ? "设置已保存，已有文件需要重写输出" : "设置已保存，无新增输出同步要求", invalidate: [["status"], ["meta"]] });
     if (!r) return;
     setErrors({});
     setRestored(false);
@@ -214,10 +236,16 @@ export default function Settings() {
   };
 
   return (
-    <div className="xl:grid xl:grid-cols-[170px_minmax(0,1fr)] xl:gap-6">
+    <div className="space-y-4">
+      <RouteTabs label="设置类别" items={CATEGORIES.map(([section, name]) => {
+        const keys = GROUPS.filter(group => settingsCategory(group.id) === section).flatMap(group => group.keys);
+        return {href: routeHref("settings", {section}), active: !needle && category === section,
+          label: `${name}${keys.some(key => errors[key]) ? " · 有错误" : keys.some(key => changed.includes(key)) ? " · 未保存" : ""}`};
+      })} />
+      <div className="xl:grid xl:grid-cols-[160px_minmax(0,1fr)] xl:gap-6">
       <nav className="sticky top-16 hidden h-fit space-y-0.5 xl:block" aria-label="设置分组">
         {groups.map(g => (
-          <a key={g.id} href={`#/settings`} onClick={e => { e.preventDefault(); document.getElementById(`set-${g.id}`)?.scrollIntoView({ behavior: "smooth", block: "start" }); }} className="block rounded-md px-2.5 py-1.5 text-sm text-muted hover:bg-panel-2 hover:text-ink">
+          <a key={g.id} href={routeHref("settings", {section: settingsCategory(g.id), group: g.id})} onClick={e => { e.preventDefault(); document.getElementById(`set-${g.id}`)?.scrollIntoView({ block: "start" }); }} className="block rounded-md px-2.5 py-1.5 text-sm text-muted hover:bg-panel-2 hover:text-ink">
             {g.title}
             {g.keys.some(k => changed.includes(k)) && <span className="ml-1.5 inline-block size-1.5 rounded-full bg-accent align-middle" title="有没保存的改动" />}
             {g.keys.some(k => errors[k]) && <span className="ml-1.5 inline-block size-1.5 rounded-full bg-err align-middle" title="有错误" />}
@@ -238,9 +266,7 @@ export default function Settings() {
             <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted" />
             <Input className="w-full pl-8" placeholder="搜设置：名称、说明、站点、域名" value={q} onChange={e => setQ(e.target.value)} aria-label="搜索设置" />
           </div>
-          <span className="ml-auto text-[13px] text-muted">
-            生效的输出目录 <Mono>{data.effective.output_dir}</Mono>，归档目录 <Mono>{data.effective.archive_dir}</Mono>，对外地址 <Mono>{data.effective.public_base_url}</Mono>
-          </span>
+          {needle && <Button size="sm" variant="quiet" onClick={() => setQ("")}>退出全局搜索</Button>}
         </div>
         {restored && (
           <Notice tone="info" actions={<Button size="sm" onClick={discard}>不要了</Button>}>
@@ -249,11 +275,11 @@ export default function Settings() {
         )}
         <QueryNotice query={settingsQuery} label="设置" />
         {data.output_sync && (
-          <Notice
+          <Notice tone={data.output_sync.status === "synced" ? "ok" : "warn"}
             actions={
               <>
               {data.output_sync.job_id && <Button size="sm" onClick={()=>navigate("jobs",{job:String(data.output_sync!.job_id)})}>查看同步任务 #{data.output_sync.job_id}</Button>}
-              {!["running","paused","synced"].includes(data.output_sync.status) && <Button size="sm" variant="primary" onClick={() => navigate("maintenance")}>
+              {!["running","paused","synced"].includes(data.output_sync.status) && <Button size="sm" variant="primary" onClick={() => navigate("maintenance", {tab:"center", operation:"rewrite"})}>
                 去媒体库管理确认重写
               </Button>}
               </>
@@ -263,6 +289,9 @@ export default function Settings() {
             <p className="mt-1 text-xs">影响：{data.output_sync.keys.map(label).join("、")}。普通库按模板更新或移动文件；外部整理库仅原地修改 STRM，找不到的文件按现有保护策略处理。</p>
           </Notice>
         )}
+        {needle && groups.length > 0 && <p className="text-sm text-muted">跨类别搜索「{q}」· 找到 {groups.reduce((total, group) => total + group.keys.length, 0)} 项</p>}
+        {!needle && category === "output" && <p className="break-all text-sm text-muted">生效的输出目录 <Mono>{data.effective.output_dir}</Mono> · 归档目录 <Mono>{data.effective.archive_dir}</Mono></p>}
+        {!needle && category === "playback" && <p className="break-all text-sm text-muted">生效的对外地址 <Mono>{data.effective.public_base_url}</Mono></p>}
         {!groups.length && <div className="py-16 text-center text-sm text-muted">没有和「{q}」相关的设置</div>}
         <fieldset disabled={run.busy} className="space-y-4">
         {groups.map(g => (
@@ -278,6 +307,7 @@ export default function Settings() {
           </Panel>
         ))}
         </fieldset>
+      </div>
       </div>
     </div>
   );

@@ -47,7 +47,7 @@ export default function PlaybackGuide() {
         <p className="text-sm"><b>网关解析策略 resolve_mode：</b>控制 /api/resolve 返回直链还是中转地址，与普通播放模式独立。</p>
         <p className="text-sm"><b>网关链路模式：</b>只对解析结果中需要中转的资源生效。Relay 让媒体经过网关，302 让播放器直接访问解析服务的公网中转地址。</p>
         <p className="text-sm text-muted">故障回退、Emby 自己拉流、播放器直接打开 STRM 都是运行路径，不是还需要配置的其他链路模式。</p>
-        <a className="inline-block text-sm text-accent underline" href="#/settings">前往设置修改并保存</a>
+        <a className="inline-block text-sm text-accent underline" href="#/settings?section=playback">前往播放与网关设置</a>
       </Panel>
 
       <Panel title="配置组合与媒体路径" bodyClassName="space-y-4">

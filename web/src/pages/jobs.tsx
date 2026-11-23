@@ -1,11 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
-import { Pause, Play, RotateCw, Trash2, X, XCircle } from "lucide-react";
+import { Pause, Play, Plus, RotateCw, Trash2, X, XCircle } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { ErrorText, Pager, QueryNotice } from "@/components/common";
 import { ask } from "@/components/confirm";
 import { CrawlResults, JobLogs } from "@/components/job-history";
 import { PrefixProgress } from "@/components/prefix-crawl";
 import { TaskFilePreview } from "@/components/task-file-preview";
+import { RouteTabs } from "@/components/route-tabs";
+import { routeHref } from "@/lib/console-navigation";
 import { navigate } from "@/lib/route";
 import { Button } from "@/components/ui/button";
 import { Chip, EmptyRow, KV, Mono, Panel, Progress, Table, Td, Th } from "@/components/ui/data";
@@ -27,6 +29,7 @@ const KINDS: { value: Kind; label: string }[] = [
   { value: "quality", label: "画质探测" },
   { value: "backfill", label: "补全详情" },
 ];
+const JOB_VIEWS = [["", "全部"], ["active", "进行中"], ["review", "待确认"], ["problem", "失败与取消"], ["done", "已完成"]] as const;
 
 export const jobTotal = (j: Job) => Object.values(j.tasks).reduce((a, b) => a + (b ?? 0), 0);
 export const jobFinished = (j: Job) => (j.tasks.done ?? 0) + (j.tasks.failed ?? 0) + (j.tasks.gone ?? 0) + (j.tasks.cancelled ?? 0);
@@ -66,6 +69,7 @@ function progressText(j: Job): string {
 export default function Jobs() {
   const { params } = useRoute();
   const openId = Number(params.get("job")) || null;
+  const creating = params.get("view") === "new" && !openId;
   const setOpen = (id: number | null) => {
     const p = new URLSearchParams(params);
     if (id) p.set("job", String(id));
@@ -73,8 +77,9 @@ export default function Jobs() {
     replaceParams(p);
   };
   const page = Math.max(1,Number(params.get("page")) || 1);
-  const filter = { status: params.get("status") ?? "", kind: params.get("kind") ?? "",q:params.get("q") ?? "",page };
-  const setFilter = (k: "status" | "kind" | "q" | "page", v: string) => {
+  const state = JOB_VIEWS.find(([key]) => key === params.get("status"))?.[0] ?? "";
+  const filter = { status: state, kind: params.get("kind") ?? "",q:params.get("q") ?? "",page };
+  const setFilter = (k: "kind" | "q" | "page", v: string) => {
     const p = new URLSearchParams(params);
     if (v) p.set(k, v);
     else p.delete(k);
@@ -90,19 +95,23 @@ export default function Jobs() {
 
   return (
     <>
-      <NewJob />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <RouteTabs label="任务视图" items={JOB_VIEWS.map(([key, label]) => {
+          const next = new URLSearchParams(params);
+          for (const name of ["job", "page", "view", "status"]) next.delete(name);
+          if (key) next.set("status", key);
+          return { href: routeHref("jobs", next), label, active: !creating && state === key };
+        })} />
+        {!creating && <Button variant="primary" onClick={() => navigate("jobs", {view: "new"})}><Plus />新建任务</Button>}
+      </div>
+      {creating ? <NewJob /> : <>
+      {status?.engine.paused && <p className="text-sm text-warn" role="status">全局调度已暂停：不会领取新的业务子任务，已经开始的步骤会先收尾。</p>}
       <Panel
-        title="任务"
+        title={state === "review" ? "待确认的预览" : "任务列表"}
         bodyClassName="p-0"
         actions={
           <>
             <Input value={filter.q} onChange={e=>setFilter("q",e.target.value)} placeholder="搜任务名称或编号" aria-label="搜索任务" className="w-44" />
-            <Select value={filter.status} onChange={e => setFilter("status", e.target.value)} aria-label="按状态筛选任务" className="w-32">
-              <option value="">全部状态</option>
-              <option value="active">进行中 / 暂停</option>
-              <option value="problem">有失败或已取消</option>
-              <option value="done">顺利完成</option>
-            </Select>
             <Select value={filter.kind} onChange={e => setFilter("kind", e.target.value)} aria-label="按类型筛选任务" className="w-36">
               <option value="">全部类型</option>
               {Object.entries(KIND_NAMES).map(([k, name]) => <option key={k} value={k}>{name}</option>)}
@@ -136,11 +145,11 @@ export default function Jobs() {
                 >
                   <Td className="pl-4 text-muted">{j.id}</Td>
                   <Td>
-                    <div className="font-medium">{j.name}</div>
+                    <button type="button" onClick={event => {event.stopPropagation(); setOpen(j.id);}} className="text-left font-medium hover:text-accent hover:underline">{j.name}</button>
                     <div className="text-xs text-muted">{kindName(j.kind)}</div>
                   </Td>
                   <Td>
-                    <Chip tone={j.status === "done" && j.state.partial_failure ? "warn" : stTone}>{jobLabel(j)}</Chip>
+                    <Chip tone={state === "review" || j.status === "done" && j.state.partial_failure ? "warn" : stTone}>{state === "review" ? "待确认" : jobLabel(j)}</Chip>
                     {j.phase_detail && <p className="mt-1 max-w-80 text-xs text-muted">{j.phase_detail}</p>}
                   </Td>
                   <Td>
@@ -161,11 +170,12 @@ export default function Jobs() {
                 </tr>
               );
             })}
-            {jobs.length === 0 && !jobsQuery.error && !jobsQuery.isPending && <EmptyRow cols={7}>{filter.status || filter.kind ? "没有符合筛选的任务" : "还没有任务。在上面新建一个，或者到「输出库与订阅」建订阅。"}</EmptyRow>}
+            {jobs.length === 0 && !jobsQuery.error && !jobsQuery.isPending && <EmptyRow cols={7}>{state === "review" ? "当前没有需要确认的预览。" : filter.status || filter.kind || filter.q ? "没有符合筛选的任务" : "还没有任务，可新建一次性任务，或到「订阅」设置抓取来源。"}</EmptyRow>}
           </tbody>
         </Table>
       </Panel>
       <Pager page={page} size={50} total={jobsQuery.data?.total ?? 0} onPage={n=>setFilter("page",String(n))} />
+      </>}
       <Sheet open={!!openId} onOpenChange={o => !o && setOpen(null)}>
         {!open && <SheetContent label={`任务 #${openId}`}><QueryNotice query={detail} label={`任务 #${openId}`} /><Button onClick={()=>setOpen(null)}>关闭</Button></SheetContent>}
         {open && (
@@ -194,11 +204,12 @@ function NewJob() {
     if (kind === "videos") Object.assign(body, { site: f.site, urls: f.urls });
     if (kind === "probe") body.site = f.site;
     if (kind !== "backfill" && f.library_id) body.library_id = f.library_id;
-    await run(() => api.post<{ id: number }>("/api/jobs", body), { success: r => `已创建任务 #${r.id}`, invalidate: [["jobs"], ["status"]] });
+    const result = await run(() => api.post<{ id: number }>("/api/jobs", body), { success: r => `已创建任务 #${r.id}`, invalidate: [["jobs"], ["status"]] });
+    if (result) navigate("jobs", {status: "active", job: String(result.id)});
   };
 
   const hint: Record<Kind, string> = {
-    list: `一次性抓取某个列表并输出到所选的库。${site.hint ? site.hint + "。" : ""}同一番号已经在库里（别的站抓过）的，只给它加一个源。要定时跟进更新，用「输出库与订阅」里的订阅。`,
+    list: `一次性抓取某个列表并输出到所选的库。${site.hint ? site.hint + "。" : ""}同一番号已经在库里的只加一个源。要定时跟进更新，请新建订阅。`,
     videos: "抓取指定影片的详情并加入所选的库，比批量任务先执行。",
     backfill: "为所有还没有详情的影片排队抓详情，写入它们所在的各个库。",
     probe: "给库里的影片找备用源：按番号到所选站点逐部查找（每部一次请求），找到就挂成这部影片的另一个源，播放时原来的源不能用会自动换过去。某个站没有的影片，在「补源重查间隔」内不再重复查。",
@@ -207,7 +218,7 @@ function NewJob() {
   };
 
   return (
-    <Panel title="新建抓取 / 补源任务" actions={<Button size="sm" onClick={() => navigate("maintenance", f.library_id ? {library: String(f.library_id)} : {})}>核对、重写与清理 → 媒体库管理</Button>}>
+    <Panel title="新建一次性任务" actions={<Button size="sm" onClick={() => navigate("subscriptions")}>订阅来源</Button>}>
       <Segmented value={kind} onChange={setKind} options={KINDS} className="mb-4 flex-wrap" />
       <div className="flex flex-wrap items-end gap-3">
         {(kind === "list" || kind === "videos" || kind === "probe") && (
@@ -352,13 +363,13 @@ function JobDetail({ job, now, onDeleted }: { job: Job; now: number; onDeleted: 
           {job.status === "running" && (
             <Button size="sm" onClick={() => act("pause", "任务已暂停")}>
               <Pause />
-              暂停
+              暂停此任务
             </Button>
           )}
           {job.status === "paused" && (
             <Button size="sm" variant="primary" onClick={() => act("resume", "任务已恢复")}>
               <Play />
-              恢复
+              恢复此任务
             </Button>
           )}
           {(job.tasks.failed ?? 0) > 0 && (
@@ -430,7 +441,10 @@ function JobDetail({ job, now, onDeleted }: { job: Job; now: number; onDeleted: 
         ]} className="flex-wrap" />
         {section==="progress" && <PrefixProgress job={job} />}
         {section==="results" && <CrawlResults job={job} />}
-        {section==="logs" && <JobLogs key={`${job.id}-${logTask}`} job={job} taskId={logTask} onClear={() => setLogTask(null)} />}
+        {section==="logs" && <>
+          <Button size="sm" asChild><a href={routeHref("logs", {area: "task", job: String(job.id)})}>在日志页查看此任务</a></Button>
+          <JobLogs key={`${job.id}-${logTask}`} job={job} taskId={logTask} onClear={() => setLogTask(null)} />
+        </>}
 
         {section==="tasks" && <section>
           <div className="mb-2 flex flex-wrap items-center gap-2">

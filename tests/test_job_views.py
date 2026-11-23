@@ -90,6 +90,49 @@ def test_job_list_and_detail_agree_on_background_wait(tmp_path):
             assert result["tasks"] == {"done": 2, "pending": 2}
 
 
+def test_review_filter_returns_only_unconfirmed_actionable_previews(tmp_path):
+    with TestClient(create_app(BootConfig(data_dir=tmp_path))) as client:
+        db = client.app.state.ctx.db
+
+        async def seed():
+            async def add(kind, state, params=None, status="done"):
+                job_id = await db.create_job(kind, "核对样例", params or {}, status=status)
+                await db.update_job(job_id, state={"preview_token": "test-token", **state})
+                return job_id
+
+            await add("maintenance_preview", {"ready": True, "eligible": 0})
+            await add("maintenance_preview", {"ready": False, "eligible": 1})
+            await add("maintenance_preview", {"ready": True, "eligible": 1, "apply_job_id": 127})
+            await add("maintenance_preview", {"ready": True, "eligible": 1, "partial_failure": True})
+            await add("maintenance_restore_preview", {"ready": True, "eligible": 1}, status="paused")
+            await add("tidy", {"orphans": 5}, {"apply": True})
+            await add("tidy", {"orphans": 0}, {"apply": False})
+            await add("verify", {"eligible": 1})
+            await add("preview", {"_preview": {"counts": {"tasks": 0}}}, {"operation": {"kind": "selection"}})
+            await add("preview", {"_preview": {"counts": {"selected_groups": 0}}}, {"operation": {"kind": "dedupe"}})
+            maintenance = await add("maintenance_preview", {"ready": True, "eligible": 1})
+            selection = await add("preview", {"_preview": {"counts": {"tasks": 2}}}, {"operation": {"kind": "selection"}})
+            return maintenance, selection
+
+        maintenance, selection = client.portal.call(seed)
+        first = client.get("/api/jobs?paged=true&status=review&limit=1").json()
+        second = client.get("/api/jobs?paged=true&status=review&limit=1&offset=1").json()
+        assert first["total"] == second["total"] == 2
+        assert [first["items"][0]["id"], second["items"][0]["id"]] == [selection, maintenance]
+        assert "_preview" not in first["items"][0]["state"]
+        only_maintenance = client.get("/api/jobs?paged=true&status=review&kind=maintenance_preview").json()
+        assert only_maintenance["total"] == 1 and only_maintenance["items"][0]["id"] == maintenance
+
+
+def test_status_reports_persisted_output_sync_state(tmp_path):
+    with TestClient(create_app(BootConfig(data_dir=tmp_path))) as client:
+        assert client.get("/api/status").json()["output_sync"] is None
+        result = client.put("/api/settings", json={"public_base_url": "https://sync.example.test"}).json()
+        status = client.get("/api/status").json()["output_sync"]
+        assert status == result["output_sync"]
+        assert status["status"] == "pending" and status["keys"] == ["public_base_url"]
+
+
 def test_restart_resumes_missav_list_while_other_site_waits(make_store, boot):
     async def run():
         db, store = await make_store()

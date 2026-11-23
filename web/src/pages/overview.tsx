@@ -1,7 +1,8 @@
-import { Activity, RotateCcw, Wifi } from "lucide-react";
+import { Activity, ArrowRight, RotateCcw, Wifi } from "lucide-react";
 import { useState } from "react";
 import { ErrorText, QueryNotice } from "@/components/common";
 import { LogLines } from "@/components/log-lines";
+import { RouteTabs } from "@/components/route-tabs";
 import { siteSignal } from "@/components/site-signals";
 import { nextSubscriptionTime } from "@/components/subscription-schedule";
 import { Button } from "@/components/ui/button";
@@ -12,7 +13,8 @@ import { fmtDomainTest, fmtDur, fmtNum, fmtTime, pct } from "@/lib/format";
 import { kindName, PLAY_MODES } from "@/lib/labels";
 import { useLogs } from "@/lib/logs";
 import { useHealth, useMeta, useRun, useStatus } from "@/lib/queries";
-import { navigate } from "@/lib/route";
+import { routeHref } from "@/lib/console-navigation";
+import { navigate, useRoute } from "@/lib/route";
 import { cn } from "@/lib/utils";
 
 export function subState(sub: Subscription): { text: string; tone: "warn" | "neutral" | "ok" } {
@@ -24,6 +26,75 @@ export function subState(sub: Subscription): { text: string; tone: "warn" | "neu
 }
 
 export default function Overview() {
+  const { params } = useRoute();
+  const view = params.get("view") || "";
+  return <>
+    <RouteTabs label="概览视图" items={[["", "待办与进度"], ["runtime", "运行详情"], ["fetch", "抓取诊断"]].map(([key, label]) => ({
+      href: routeHref("overview", key ? {view: key} : undefined), label, active: view === key,
+    }))} />
+    {view === "runtime" ? <RuntimeOverview /> : view === "fetch" ? <FetchOverview /> : <WorkOverview />}
+  </>;
+}
+
+function WorkOverview() {
+  const query = useStatus();
+  const meta = useMeta();
+  const status = query.data;
+  if (!status) return <QueryNotice query={query} label="服务状态" />;
+  const firstRuns = status.subscriptions.filter(sub => sub.enabled && !sub.initialized && !sub.listing_job_id && !sub.active_job_id
+    && status.sites.some(site => site.name === sub.site && site.enabled));
+  const sync = status.output_sync;
+  const needsSync = sync && sync.status !== "synced";
+  const running = [...new Set(status.engine.running.map(task => task.job_id))];
+  const blocked = Object.keys(status.engine.blocked);
+  return <>
+    <QueryNotice query={query} label="服务状态" />
+    <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)]">
+      <Panel title="需要处理" bodyClassName="divide-y divide-line px-4 py-0">
+        {status.engine.paused && <FocusRow title="全局调度已暂停" detail="已开始的步骤仍会收尾。需要继续时，请用侧栏的恢复调度。" href={routeHref("jobs", {status: "active"})} action="查看进行中任务" />}
+        {!!status.failures.length && <FocusRow title="最近有子任务失败" detail={<><span>任务 #{status.failures[0].job_id} · {fmtTime(status.failures[0].updated_at)}</span><div className="mt-1 break-words"><ErrorText msg={status.failures[0].last_error} /></div></>}
+          href={routeHref("jobs", {status: "problem", job: String(status.failures[0].job_id)})} action="查看失败任务" />}
+        {!!firstRuns.length && <FocusRow title={`${fmtNum(firstRuns.length)} 个订阅待首轮全量`} detail={firstRuns.slice(0, 3).map(sub => sub.name).join("、")}
+          href={routeHref("subscriptions", {state: "uninitialized"})} action="查看未初始化订阅" />}
+        {needsSync && <FocusRow title="已有输出尚未同步" detail={sync.status === "running" ? "正在重写输出，完成后会刷新状态。" : "设置已保存；已有 STRM 或输出路径需要按当前设置更新。"}
+          href={routeHref("settings", {section: "output"})} action="查看同步状态" />}
+        {status.missing > 0 && <FocusRow title={`${fmtNum(status.missing)} 个 STRM 路径未找到`} detail="先检查挂载，区分移动、误删和主动删除，再决定是否补回。"
+          href={routeHref("maintenance")} action="判断文件缺失原因" />}
+        {!!blocked.length && <FocusRow title={`${blocked.map(meta.label).join("、")} 暂时无法抓取`} detail="冷却后自动重试；可以查看具体域名状态。" href={routeHref("overview", {view: "fetch"})} action="打开抓取诊断" />}
+        {!status.engine.paused && !status.failures.length && !firstRuns.length && !needsSync && !status.missing && !blocked.length &&
+          <p className="py-5 text-sm text-muted">当前没有需要处理的异常或待同步输出。</p>}
+      </Panel>
+      <div className="space-y-4">
+        <Panel title="正在运行" actions={<Button asChild size="sm" variant="quiet"><a href={routeHref("jobs", {status: "active"})}>全部进行中</a></Button>}>
+          {running.length ? <ul className="space-y-2 text-sm">{running.slice(0, 5).map(id => <li key={id}>
+            <a className="text-accent hover:underline" href={routeHref("jobs", {job: String(id)})}>任务 #{id}</a> · {status.engine.running.filter(task => task.job_id === id).length} 个子任务执行中
+          </li>)}</ul> : <p className="text-sm text-muted">当前没有执行中的子任务。</p>}
+        </Panel>
+        <Panel title="常用入口" bodyClassName="divide-y divide-line px-4 py-0">
+          <FocusRow title="在影片库找片" detail="搜索、检查播放源或试播。" href={routeHref("videos")} action="打开影片库" />
+          <FocusRow title="跟进站点更新" detail="管理订阅来源和输出库。" href={routeHref("subscriptions")} action="打开订阅" />
+          <FocusRow title="处理磁盘文件" detail="盘点、补全、同步缺失记录或恢复。" href={routeHref("maintenance")} action="打开媒体库管理" />
+        </Panel>
+      </div>
+    </div>
+  </>;
+}
+
+function FocusRow({ title, detail, href, action }: { title: string; detail: React.ReactNode; href: string; action: string }) {
+  return <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3">
+    <div className="min-w-0 flex-1 basis-48"><h3 className="text-sm font-semibold">{title}</h3><div className="mt-1 text-xs text-muted">{detail}</div></div>
+    <Button asChild size="sm" variant="quiet"><a href={href}>{action}<ArrowRight /></a></Button>
+  </div>;
+}
+
+function FetchOverview() {
+  const query = useStatus();
+  return <><QueryNotice query={query} label="抓取状态" />{query.data && <Channels s={query.data} />}
+    <Button asChild><a href={routeHref("settings", {section: "fetch"})}>打开抓取设置</a></Button>
+    <Button asChild className="ml-2"><a href={routeHref("logs", {area: "task"})}>查看任务日志流</a></Button></>;
+}
+
+function RuntimeOverview() {
   const statusQuery = useStatus();
   const s = statusQuery.data;
   const run = useRun();
@@ -123,10 +194,7 @@ export default function Overview() {
           />
         </Panel>
 
-        <Channels s={s} />
       </div>
-
-      <PlaybackHealth />
 
       <div className="grid gap-4 xl:grid-cols-2">
         <Panel
@@ -136,7 +204,7 @@ export default function Overview() {
               <span className="text-[13px] text-muted">
                 启用 {enabledSubs.length} / 共 {s.subscriptions.length}{upcoming.length < enabledSubs.length ? `，下面是最近要跑的 ${upcoming.length} 个` : ""}
               </span>
-              <Button size="sm" variant="ghost" onClick={() => navigate("libraries")}>
+              <Button size="sm" variant="ghost" onClick={() => navigate("subscriptions")}>
                 管理订阅
               </Button>
             </>
@@ -188,7 +256,7 @@ export default function Overview() {
                   </tr>
                 );
               })}
-              {s.subscriptions.length === 0 && <EmptyRow cols={6}>还没有订阅。到「输出库与订阅」新建一个，用 cron 自动跟进站点更新。</EmptyRow>}
+              {s.subscriptions.length === 0 && <EmptyRow cols={6}>还没有订阅。到「订阅」新建一个，用 cron 自动跟进站点更新。</EmptyRow>}
               {s.subscriptions.length > 0 && upcoming.length === 0 && <EmptyRow cols={6}>没有启用的订阅。</EmptyRow>}
             </tbody>
           </Table>
@@ -313,9 +381,10 @@ function Metrics({ s, queueSum, c }: { s: Status; queueSum: (k: "pending" | "run
 
 const HEALTH_TONES: Tone[] = ["ok", "warn", "warn", "err"];
 
-function PlaybackHealth() {
+export function PlaybackHealth() {
   const run = useRun();
-  const { data } = useHealth();
+  const health = useHealth();
+  const { data } = health;
   const hosts = data?.hosts ?? [];
   return (
     <Panel
@@ -336,6 +405,7 @@ function PlaybackHealth() {
         </>
       }
     >
+      <QueryNotice query={health} label="播放连通性" />
       <Table>
         <thead>
           <tr>
@@ -372,11 +442,11 @@ function PlaybackHealth() {
               </tr>
             );
           })}
-          {hosts.length === 0 && <EmptyRow cols={7}>还没有数据。播放过影片、或者检测一次之后，这里会列出各播放站能不能播、快不快。</EmptyRow>}
+          {data && hosts.length === 0 && <EmptyRow cols={7}>还没有连通性样本。播放影片或手动检测后刷新。</EmptyRow>}
         </tbody>
       </Table>
       <p className="mt-3 text-[13px] text-muted">
-        测的是本服务到各播放站 CDN 的网络：中转时完全准，302 给外网客户端时只能参考。开着「按连通性挑源」时，不通、不稳、慢的播放站排到后面。
+        样本衡量本服务到各播放站 CDN 的连接，不代表播放器的起播或完整观看；302 直连还取决于客户端网络。启用「按连通性挑源」后，较差的线路会排到后面。
       </p>
     </Panel>
   );

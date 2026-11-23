@@ -229,6 +229,7 @@ export interface Status {
   output_dir: string;
   public_base_url: string;
   play_mode: string;
+  output_sync?: OutputSync | null;
   now: number;
 }
 
@@ -594,5 +595,6 @@ export interface LogItem {
   level: string;
   name: string;
   area?: LogArea; // 旧版本的服务端没有
+  request_id?: string;
   msg: string;
 }

@@ -1,4 +1,4 @@
-import { CalendarClock, Film, FolderTree, History, LayoutDashboard, ListChecks, LogOut, Menu as MenuIcon, Monitor, Moon, PanelLeftClose, PanelLeftOpen, Pause, Play, RotateCw, ScrollText, Settings2, Sun } from "lucide-react";
+import { CalendarClock, Film, FolderTree, HardDrive, History, LayoutDashboard, ListChecks, LogOut, Menu as MenuIcon, Monitor, Moon, PanelLeftClose, PanelLeftOpen, Pause, Play, RotateCw, Rss, ScrollText, Settings2, Sun } from "lucide-react";
 import { type ComponentType, lazy, Suspense, useEffect, useState } from "react";
 import { ConfirmHost } from "./components/confirm";
 import { PlayerHost } from "./components/player";
@@ -17,15 +17,22 @@ import Overview from "./pages/overview";
 
 const pages: { id: string; name: string; icon: ComponentType<{ className?: string }>; Page: ComponentType }[] = [
   { id: "overview", name: "概览", icon: LayoutDashboard, Page: Overview },
-  { id: "jobs", name: "任务", icon: ListChecks, Page: lazy(() => import("./pages/jobs")) },
-  { id: "schedules", name: "定时任务", icon: CalendarClock, Page: lazy(() => import("./pages/schedules")) },
   { id: "videos", name: "影片库", icon: Film, Page: lazy(() => import("./pages/videos")) },
-  { id: "play-history", name: "播放记录", icon: History, Page: lazy(() => import("./pages/play-history")) },
-  { id: "libraries", name: "输出库与订阅", icon: FolderTree, Page: lazy(() => import("./pages/libraries")) },
+  { id: "libraries", name: "输出库", icon: HardDrive, Page: lazy(() => import("./pages/libraries")) },
   { id: "maintenance", name: "媒体库管理", icon: FolderTree, Page: lazy(() => import("./pages/maintenance")) },
-  { id: "settings", name: "设置", icon: Settings2, Page: lazy(() => import("./pages/settings")) },
+  { id: "subscriptions", name: "订阅", icon: Rss, Page: lazy(() => import("./pages/libraries").then(module => ({ default: module.SubscriptionsPanel }))) },
+  { id: "jobs", name: "任务中心", icon: ListChecks, Page: lazy(() => import("./pages/jobs")) },
+  { id: "schedules", name: "定时任务", icon: CalendarClock, Page: lazy(() => import("./pages/schedules")) },
+  { id: "play-history", name: "播放记录", icon: History, Page: lazy(() => import("./pages/play-history")) },
   { id: "playback-guide", name: "播放与网关说明", icon: Monitor, Page: lazy(() => import("./pages/playback-guide")) },
   { id: "logs", name: "日志", icon: ScrollText, Page: lazy(() => import("./pages/logs")) },
+  { id: "settings", name: "设置", icon: Settings2, Page: lazy(() => import("./pages/settings")) },
+];
+const navGroups = [
+  { label: "总览", pages: ["overview"] },
+  { label: "媒体库", pages: ["videos", "libraries", "maintenance"] },
+  { label: "抓取与调度", pages: ["subscriptions", "jobs", "schedules"] },
+  { label: "排障与设置", pages: ["play-history", "logs", "settings"] },
 ];
 
 export function engineState(s: Status | undefined, error: boolean, label: (n: string) => string): { text: string; tone: Tone } {
@@ -160,7 +167,9 @@ function Nav({ current, status, user, onGo, compact = false }: { current: string
         {!compact && <span className="ml-auto text-xs text-muted">{status?.version}</span>}
       </div>
       <nav className="flex-1 space-y-0.5 overflow-y-auto p-2" aria-label="主导航">
-        {pages.map(p => (
+        {navGroups.map((group, index) => <div key={group.label} className={cn("space-y-0.5", index > 0 && "mt-2 border-t border-line pt-2")}>
+          {index > 0 && !compact && <p className="px-2.5 pb-1 text-xs text-muted">{group.label}</p>}
+          {group.pages.map(id => pages.find(p => p.id === id)!).map(p => (
           <a
             key={p.id}
             href={`#/${p.id}`}
@@ -185,7 +194,8 @@ function Nav({ current, status, user, onGo, compact = false }: { current: string
               </span>
             )}
           </a>
-        ))}
+          ))}
+        </div>)}
       </nav>
       <div className={cn("space-y-2 border-t border-line", compact ? "p-2" : "p-3")}>
         <Button

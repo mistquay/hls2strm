@@ -2,6 +2,7 @@
 
 import { useMemo, useSyncExternalStore } from "react";
 import { canonicalRoute } from "./library-management";
+import { routeHref, subscriptionRoute, type RouteParams } from "./console-navigation";
 
 export interface Route {
   page: string;
@@ -11,7 +12,8 @@ export interface Route {
 function parse(hash: string): Route {
   const raw = hash.replace(/^#\/?/, "");
   const [page, query = ""] = raw.split("?", 2);
-  return canonicalRoute(page || "overview", new URLSearchParams(query));
+  const params = new URLSearchParams(query);
+  return canonicalRoute(subscriptionRoute(page || "overview", params), params);
 }
 
 function subscribe(cb: () => void) {
@@ -24,20 +26,14 @@ export function useRoute(): Route {
   return useMemo(() => parse(hash), [hash]);
 }
 
-function build(page: string, params?: URLSearchParams | Record<string, string>): string {
-  const p = params instanceof URLSearchParams ? params : new URLSearchParams(params);
-  const q = p.toString();
-  return `#/${page}${q ? "?" + q : ""}`;
-}
-
 /** 换页（进历史记录）。 */
-export function navigate(page: string, params?: URLSearchParams | Record<string, string>) {
-  location.hash = build(page, params);
+export function navigate(page: string, params?: RouteParams) {
+  location.hash = routeHref(page, params);
 }
 
 /** 只改当前页的参数（筛选、翻页）：替换历史记录，不刷屏后退按钮。 */
 export function replaceParams(params: URLSearchParams) {
-  const url = build(parse(location.hash).page, params);
+  const url = routeHref(parse(location.hash).page, params);
   if (url === location.hash) return;
   history.replaceState(null, "", url);
   window.dispatchEvent(new HashChangeEvent("hashchange"));

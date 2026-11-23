@@ -24,7 +24,7 @@ import { playVideo } from "@/components/player";
 import { Button } from "@/components/ui/button";
 import { Chip, Code, EmptyRow, Panel, Table, Td, Th } from "@/components/ui/data";
 import { Field, Input, Segmented, Select } from "@/components/ui/form";
-import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from "@/components/ui/overlay";
+import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuSub, MenuSubContent, MenuSubTrigger, MenuTrigger } from "@/components/ui/overlay";
 import { openDetail } from "@/components/video-detail";
 import { OperationPreview, type OperationRequest } from "@/components/operation-preview";
 import { Dialog, DialogContent } from "@/components/ui/overlay";
@@ -126,7 +126,7 @@ export default function Videos() {
     });
   }, [params, sort, order, page, size]);
 
-  const { data, isFetching, isError, error } = useQuery({
+  const { data, isFetching, isPlaceholderData, isError, error, refetch } = useQuery({
     queryKey: ["videos", apiQuery],
     queryFn: ({ signal }) => api.get<Page<Video>>(`/api/videos${apiQuery}`, signal),
     placeholderData: keepPreviousData,
@@ -145,6 +145,16 @@ export default function Videos() {
       return next;
     });
   const allOnPage = items.length > 0 && items.every(v => selected.has(v.id));
+  const onPageCount = allMatching ? items.length : items.filter(video => selected.has(video.id)).length;
+  const selectionBlocked = isPlaceholderData || isError || q !== p("q");
+  const selectPage = () => setSelected(previous => {
+    const next = new Set(previous);
+    for (const video of items) {
+      if (allOnPage) next.delete(video.id);
+      else next.add(video.id);
+    }
+    return next;
+  });
 
   const advancedCount = ADVANCED.filter(k => params.has(k)).length;
   const [showFilters, setShowFilters] = useState(advancedCount > 0);
@@ -164,8 +174,6 @@ export default function Videos() {
         </DialogContent>
       </Dialog>
       <div className="flex flex-wrap items-center gap-2">
-        <PrefixCrawl filter={selectionFilter(apiQuery)} ids={allMatching ? [] : [...selected]} />
-        <Button onClick={()=>setDedupe({kind:"dedupe",payload:{}})}>同片整理</Button>
         <div className="relative min-w-[220px] flex-1">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted" />
           <Input value={q} onChange={e => setQ(e.target.value)} placeholder="搜番号、标题、女优、标签" className="pl-8" aria-label="搜索影片" />
@@ -222,10 +230,21 @@ export default function Videos() {
 
       <ActiveFilters params={params} update={update} libraries={libraries} siteLabel={meta.label} />
 
-      <Button size="sm" disabled={isFetching || isError || !data?.total} onClick={()=>setAllMatching(true)}>按当前筛选的全部 {data?.total ?? 0} 部批量处理</Button>
-      {(selected.size > 0 || allMatching) && <BatchBar ids={[...selected]} filter={selectionFilter(apiQuery)} allMatching={allMatching} total={data?.total ?? 0} onDone={() => {setSelected(new Set());setAllMatching(false);}} />}
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm text-muted">{isPlaceholderData ? "正在读取筛选结果…" : `共 ${data?.total ?? "—"} 部 · 本页已选 ${onPageCount} 部`}</span>
+        {view === "grid" && <Button size="sm" disabled={selectionBlocked || allMatching || !items.length} onClick={selectPage}>{allOnPage ? "取消本页选择" : "选中本页"}</Button>}
+        <Button size="sm" disabled={isFetching || selectionBlocked || !data?.total || allMatching} onClick={()=>setAllMatching(true)}>选择全部筛选结果</Button>
+        <details className="relative ml-auto w-fit">
+          <summary className="cursor-pointer rounded-md border border-line bg-panel px-2.5 py-1.5 text-sm">影片整理工具</summary>
+          <div className="absolute right-0 z-30 mt-1 grid w-max max-w-[80vw] gap-2 rounded-lg border border-line bg-panel p-2 shadow-md">
+            <PrefixCrawl filter={selectionFilter(apiQuery)} ids={allMatching ? [] : [...selected]} disabled={selectionBlocked} />
+            <Button onClick={()=>setDedupe({kind:"dedupe",payload:{}})}>同片整理</Button>
+          </div>
+        </details>
+      </div>
+      {!selectionBlocked && (selected.size > 0 || allMatching) && <BatchBar key={selectionQuery} ids={[...selected]} filter={selectionFilter(apiQuery)} allMatching={allMatching} total={data?.total ?? 0} onDone={() => {setSelected(new Set());setAllMatching(false);}} />}
 
-      {isError && <p className="text-sm text-err">加载失败：{(error as Error).message}</p>}
+      {isError && <div className="flex flex-wrap items-center gap-2 text-sm" role="alert"><p className="text-err">加载失败：{(error as Error).message}</p><Button size="sm" onClick={() => refetch()}>重试</Button></div>}
 
       {view === "table" ? (
         <Panel bodyClassName="px-4 py-0" className={cn(isFetching && "opacity-80")}>
@@ -236,8 +255,9 @@ export default function Videos() {
                   <input
                     type="checkbox"
                     aria-label="选中本页"
-                    checked={allOnPage}
-                    onChange={() => setSelected(prev=>{const next=new Set(prev);items.forEach(v=>allOnPage ? next.delete(v.id) : next.add(v.id));return next;})}
+                    disabled={selectionBlocked || allMatching || !items.length}
+                    checked={allOnPage || allMatching && !!items.length}
+                    onChange={selectPage}
                   />
                 </Th>
                 <Th className="w-[104px]" />
@@ -252,18 +272,18 @@ export default function Videos() {
             </thead>
             <tbody>
               {items.map(v => (
-                <VideoRow key={v.id} v={v} selected={selected.has(v.id)} onToggle={() => toggle(v.id)} addFacet={addFacet} />
+                <VideoRow key={v.id} v={v} selected={allMatching || selected.has(v.id)} selectionDisabled={selectionBlocked || allMatching} onToggle={() => toggle(v.id)} addFacet={addFacet} />
               ))}
-              {items.length === 0 && !isFetching && <EmptyRow cols={9}>没有符合条件的影片。{params.toString() ? "放宽一些筛选条件试试。" : ""}</EmptyRow>}
+              {items.length === 0 && !isFetching && !isError && <EmptyRow cols={9}>没有符合条件的影片。{params.toString() ? "放宽一些筛选条件试试。" : ""}</EmptyRow>}
             </tbody>
           </Table>
         </Panel>
       ) : (
         <div className={cn("grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6", isFetching && "opacity-80")}>
           {items.map(v => (
-            <VideoCard key={v.id} v={v} selected={selected.has(v.id)} onToggle={() => toggle(v.id)} />
+            <VideoCard key={v.id} v={v} selected={allMatching || selected.has(v.id)} selectionDisabled={selectionBlocked || allMatching} onToggle={() => toggle(v.id)} />
           ))}
-          {items.length === 0 && !isFetching && <p className="col-span-full py-10 text-center text-sm text-muted">没有符合条件的影片。</p>}
+          {items.length === 0 && !isFetching && !isError && <p className="col-span-full py-10 text-center text-sm text-muted">没有符合条件的影片。</p>}
         </div>
       )}
 
@@ -455,53 +475,40 @@ function BatchBar({ ids, onDone,filter,allMatching,total }: { ids: number[]; onD
       <span className="text-sm">
         {allMatching ? "当前筛选全部" : "跨页已选"} <b>{allMatching ? total : ids.length}</b> 部
       </span>
-      <div className="mx-1 h-4 w-px bg-line" />
+      <Button size="sm" onClick={() => batch({ action: "refresh" })}><RefreshCw />影片资料</Button>
       <Menu>
         <MenuTrigger asChild>
-          <Button size="sm">
-            <Search />
-            查找其他源
-          </Button>
+          <Button size="sm"><Play />播放源</Button>
         </MenuTrigger>
         <MenuContent align="start">
-          <MenuItem onSelect={() => batch({ action: "probe" })}>所有还没有源的站点</MenuItem>
-          <MenuSeparator />
-          <MenuLabel>只到这个站找</MenuLabel>
+          <MenuItem onSelect={() => batch({ action: "probe" })}>查找其他源</MenuItem>
+          <MenuSub><MenuSubTrigger>到指定站点补源</MenuSubTrigger><MenuSubContent>
           {Object.entries(meta.sites).map(([site, m]) => (
             <MenuItem key={site} onSelect={() => batch({ action: "probe", sites: [site] })}>
               {m.label}
             </MenuItem>
           ))}
+          </MenuSubContent></MenuSub>
+          <MenuSeparator />
+          <MenuSub><MenuSubTrigger disabled={allMatching}><Trash2 />删除指定站点的源</MenuSubTrigger><MenuSubContent>
+            {Object.entries(meta.sites).map(([site, m]) => <MenuItem key={site} danger onSelect={() => batch({action: "remove_source", sites: [site]})}>{m.label}</MenuItem>)}
+          </MenuSubContent></MenuSub>
+          <MenuItem disabled={allMatching} onSelect={() => batch({ action: "restore_source" })}>恢复已删源</MenuItem>
         </MenuContent>
       </Menu>
-      <Button size="sm" onClick={() => navigate("maintenance", allMatching ? {filter:JSON.stringify(filter)} : {ids:ids.join(","),...(filter.library_id?{library:String(filter.library_id)}:{})})}>维护与清理</Button>
-      <Button size="sm" onClick={() => batch({ action: "refresh" })}>
-        <RefreshCw />
-        刷新详情
-      </Button>
       <Menu>
         <MenuTrigger asChild>
-            <Button size="sm">
-            <FolderPlus />
-            加入输出库
-          </Button>
+          <Button size="sm"><FolderPlus />输出库</Button>
         </MenuTrigger>
         <MenuContent align="start">
+          <MenuSub><MenuSubTrigger disabled={!libraries.length}>加入输出库</MenuSubTrigger><MenuSubContent>
           {libraries.map(l => (
             <MenuItem key={l.id} onSelect={() => batch({ action: "add", library_id: l.id })}>
               {l.name}
             </MenuItem>
           ))}
-        </MenuContent>
-      </Menu>
-      <Menu>
-        <MenuTrigger asChild>
-            <Button size="sm" disabled={allMatching} title={allMatching ? "移出输出库请显式选择影片" : undefined}>
-              <FolderMinus />
-            移出输出库
-          </Button>
-        </MenuTrigger>
-        <MenuContent align="start">
+          </MenuSubContent></MenuSub>
+          <MenuSub><MenuSubTrigger disabled={allMatching || !libraries.length}><FolderMinus />移出输出库</MenuSubTrigger><MenuSubContent>
           {libraries.map(l => (
             <MenuItem
               key={l.id}
@@ -510,35 +517,18 @@ function BatchBar({ ids, onDone,filter,allMatching,total }: { ids: number[]; onD
               {l.name}
             </MenuItem>
           ))}
-        </MenuContent>
-      </Menu>
-      <Menu>
-        <MenuTrigger asChild>
-            <Button size="sm" disabled={allMatching} title={allMatching ? "删除源请显式选择影片" : undefined}>
-              <Trash2 />
-            删除源
-          </Button>
-        </MenuTrigger>
-        <MenuContent align="start">
-          <MenuLabel>删掉选中影片在哪个站的源</MenuLabel>
-          {Object.entries(meta.sites).map(([site, m]) => (
-            <MenuItem
-              key={site}
-              danger
-              onSelect={() => batch({ action: "remove_source", sites: [site] })}
-            >
-              {m.label}
-            </MenuItem>
-          ))}
+          </MenuSubContent></MenuSub>
           <MenuSeparator />
-          <MenuItem onSelect={() => batch({ action: "restore_source" })}>恢复删掉的源</MenuItem>
+          <MenuItem onSelect={() => navigate("maintenance", allMatching ? {filter:JSON.stringify(filter)} : {ids:ids.join(","),...(filter.library_id?{library:String(filter.library_id)}:{})})}>维护磁盘文件与记录</MenuItem>
         </MenuContent>
       </Menu>
+      {allMatching && <span className="text-xs text-muted">移出库、删源和恢复源需逐条或按页选择。</span>}
       <Button size="sm" variant="quiet" className="ml-auto" onClick={onDone}>
         取消选择
       </Button>
       <Dialog open={!!operation} onOpenChange={open=>!open && setOperation(null)}>
         <DialogContent title="确认批量处理范围" className="max-w-3xl" footer={<Button onClick={()=>setOperation(null)}>关闭</Button>}>
+          {operation && <p className="text-sm">{({probe:"查找播放源", refresh:"刷新影片详情", add:"加入输出库", remove:"移出输出库", remove_source:"删除播放源", restore_source:"恢复播放源"} as Record<string, string>)[String(operation.payload.action)]} · {allMatching ? `当前筛选约 ${total} 部，以预览实际匹配为准` : `手动选中 ${ids.length} 部`}{operation.payload.library_id ? ` · ${libraries.find(lib => lib.id === operation.payload.library_id)?.name || `库 #${operation.payload.library_id}`}` : ""}</p>}
           {operation?.payload.action==="remove" && <p className="text-sm text-warn">移出会删除本服务输出；外部整理库的独占目录移进回收区。规则或来源库以后可能把符合条件的影片重新加入。</p>}
           {operation?.payload.action==="remove_source" && <p className="text-sm text-warn">删除后不会自动重新使用该站源。没有其他可用源的影片会移出输出库，文件归档；可通过“恢复删掉的源”恢复。</p>}
           {operation && <OperationPreview request={operation} onApplied={()=>{setOperation(null);[["videos"],["jobs"],["libraries"],["status"]].forEach(queryKey=>qc.invalidateQueries({queryKey}));onDone();}} />}
@@ -582,11 +572,13 @@ function SourceChips({ v }: { v: Video }) {
 function VideoRow({
   v,
   selected,
+  selectionDisabled,
   onToggle,
   addFacet,
 }: {
   v: Video;
   selected: boolean;
+  selectionDisabled: boolean;
   onToggle: () => void;
   addFacet: (key: ListKey, field: FacetField, item: string, name: string) => void;
 }) {
@@ -595,7 +587,7 @@ function VideoRow({
   return (
     <tr className={cn("group", selected && "bg-accent-soft/40")}>
       <Td>
-        <input type="checkbox" checked={selected} onChange={onToggle} aria-label={`选中 ${v.slug}`} />
+        <input type="checkbox" checked={selected} disabled={selectionDisabled} onChange={onToggle} aria-label={`选中 ${v.slug}`} />
       </Td>
       <Td className="py-1.5">
         <button type="button" onClick={() => openDetail(v)} className="block" aria-label={`打开 ${v.slug} 的详情`}>
@@ -680,7 +672,7 @@ function VideoRow({
   );
 }
 
-function VideoCard({ v, selected, onToggle }: { v: Video; selected: boolean; onToggle: () => void }) {
+function VideoCard({ v, selected, selectionDisabled, onToggle }: { v: Video; selected: boolean; selectionDisabled: boolean; onToggle: () => void }) {
   return (
     <div className={cn("group relative overflow-hidden rounded-md border bg-panel", selected ? "border-accent ring-2 ring-accent/30" : "border-line")}>
       <button type="button" onClick={() => openDetail(v)} className="relative block w-full" aria-label={`打开 ${v.slug} 的详情`}>
@@ -694,10 +686,10 @@ function VideoCard({ v, selected, onToggle }: { v: Video; selected: boolean; onT
       <label
         className={cn(
           "absolute left-1.5 top-1.5 flex size-6 cursor-pointer items-center justify-center rounded bg-black/55 transition-opacity",
-          selected ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-within:opacity-100",
+          selected ? "opacity-100" : "sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100",
         )}
       >
-        <input type="checkbox" checked={selected} onChange={onToggle} aria-label={`选中 ${v.slug}`} />
+        <input type="checkbox" checked={selected} disabled={selectionDisabled} onChange={onToggle} aria-label={`选中 ${v.slug}`} />
       </label>
       <div className="space-y-1.5 p-2.5">
         <p className="line-clamp-2 text-[13px] leading-snug" title={v.title}>

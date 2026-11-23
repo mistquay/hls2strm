@@ -3,6 +3,7 @@ import { useState } from "react";
 import { ask } from "@/components/confirm";
 import { QueryNotice } from "@/components/common";
 import { ScheduleEditor } from "@/components/schedule-editor";
+import { RouteTabs } from "@/components/route-tabs";
 import { Button } from "@/components/ui/button";
 import { Chip, EmptyRow, Help, Mono, Panel, Table, Td, Th } from "@/components/ui/data";
 import { Check, Input, Select } from "@/components/ui/form";
@@ -10,7 +11,8 @@ import { Dialog, DialogContent } from "@/components/ui/overlay";
 import { api, type ScheduledTask, type SchedulePlan, type ScheduleRun } from "@/lib/api";
 import { fmtBytes, fmtScheduledTime, fmtTime } from "@/lib/format";
 import { useRun } from "@/lib/queries";
-import { navigate } from "@/lib/route";
+import { routeHref } from "@/lib/console-navigation";
+import { navigate, replaceParams, useRoute } from "@/lib/route";
 
 const STATES: Record<string, string> = { scheduled: "待调度", disabled: "已停用", manual: "仅手动", queued: "已排队", running: "执行中",
   paused: "已暂停", uninitialized: "等待首轮全量", site_off: "站点停用", library_pending: "库变更未完成", no_targets: "无适用对象", active: "已有列表任务", failed: "上次失败" };
@@ -29,12 +31,14 @@ export default function Schedules() {
   const query = useQuery({ queryKey: ["schedules"], queryFn: ({ signal }) => api.get<ScheduledTask[]>("/api/schedules", signal), refetchInterval: 3000 });
   const run = useRun();
   const [search, setSearch] = useState("");
-  const [kind, setKind] = useState("");
+  const { params } = useRoute();
+  const kind = ["system", "subscription"].includes(params.get("kind") || "") ? params.get("kind") : "";
+  const plan = params.get("plan");
   const [state, setState] = useState("");
   const [enabled, setEnabled] = useState("");
   const [editing, setEditing] = useState<ScheduledTask | null>(null);
   const [history, setHistory] = useState<ScheduledTask | null>(null);
-  const items = (query.data ?? []).filter(p => (!kind || p.kind === kind) && (!state || p.state === state)
+  const items = (query.data ?? []).filter(p => (!plan || p.key === plan) && (!kind || p.kind === kind) && (!state || p.state === state)
     && (!enabled || p.enabled === (enabled === "yes")) && `${p.name} ${p.target}`.toLowerCase().includes(search.trim().toLowerCase()));
   const execute = async (p: ScheduledTask) => {
     if (p.destructive && !(await ask(`立即执行「${p.name}」？`, p.note, { danger: true, confirmText: "确认执行" }))) return;
@@ -43,9 +47,15 @@ export default function Schedules() {
     });
   };
   return <>
-    <Panel title="定时任务" bodyClassName="px-4 py-0" actions={<div className="flex flex-wrap gap-2">
+    <RouteTabs label="计划分类" items={[["", "全部计划"], ["subscription", "订阅计划"], ["system", "系统计划"]].map(([key, label]) => ({
+      href: routeHref("schedules", key ? {kind: key} : undefined), label, active: kind === key,
+    }))} />
+    <p className="text-sm text-muted">停用计划只阻止后续自动派发，不取消已经创建的任务。回收区和播放记录的到期清理不随全局调度暂停。</p>
+    {plan && <div className="flex flex-wrap items-center gap-2 text-sm">当前仅看指定计划 <Button size="sm" onClick={() => {
+      const next = new URLSearchParams(params); next.delete("plan"); replaceParams(next);
+    }}>查看同类计划</Button></div>}
+    <Panel title="执行计划" bodyClassName="px-4 py-0" actions={<div className="flex flex-wrap gap-2">
       <Input className="w-44" placeholder="搜索任务或输出库" aria-label="搜索定时任务" value={search} onChange={e => setSearch(e.target.value)} />
-      <Select value={kind} aria-label="任务类别" onChange={e => setKind(e.target.value)}><option value="">全部类别</option><option value="system">系统任务</option><option value="subscription">订阅</option></Select>
       <Select value={enabled} aria-label="启用状态" onChange={e => setEnabled(e.target.value)}><option value="">全部启用状态</option><option value="yes">已启用</option><option value="no">已停用</option></Select>
       <Select value={state} aria-label="执行状态" onChange={e => setState(e.target.value)}><option value="">全部执行状态</option>{Object.entries(STATES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</Select>
     </div>}>
@@ -69,9 +79,9 @@ export default function Schedules() {
             <Button size="sm" disabled={run.busy} onClick={() => run(() => api.put(`/api/schedules/${p.key}`, { cron: p.cron, interval: p.interval, timezone: p.timezone, enabled: !p.enabled }), { ...done, success: p.enabled ? "已停用自动计划" : "已启用自动计划" })}>{p.enabled ? "停用" : "启用"}</Button>
             <Button size="sm" title={p.run_blocked_reason} disabled={run.busy || !p.can_run} onClick={() => execute(p)}>立即执行</Button>
             <Button size="sm" onClick={() => setHistory(p)}>历史</Button>
-            {p.subscription_id && <Button size="sm" onClick={() => navigate("libraries", { subscription: String(p.subscription_id) })}>订阅配置</Button>}
+            {p.subscription_id && <Button size="sm" onClick={() => navigate("subscriptions", { subscription: String(p.subscription_id) })}>订阅配置</Button>}
             {p.library_id && <Button size="sm" onClick={() => navigate("videos", { library: String(p.library_id) })}>输出库</Button>}
-          </div></Td>
+          </div>{!p.can_run && p.run_blocked_reason && <p className="mt-1 text-xs text-muted">不能立即执行：{p.run_blocked_reason}</p>}</Td>
         </tr>)}{!items.length && !query.isPending && !query.error && <EmptyRow cols={6}>没有符合筛选条件的定时任务</EmptyRow>}</tbody></Table>
       <div className="py-3"><Help summary="调度、暂停与执行记录说明">
         <p>统一执行记录从升级后开始。固定间隔从上次发起执行计算，cron 按所选时区的钟点执行；重启不补跑停机期间的 cron。计划时间可能因为任务排队、首轮初始化或库变更而延后。</p>

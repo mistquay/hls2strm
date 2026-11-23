@@ -8,12 +8,16 @@ const num = (text: string, scale = 1) =>
 export function MaintenanceFilters({
   query,
   update,
+  missingOnly = false,
 }: {
   query: AssetFilter;
   update: (patch: Partial<AssetFilter>) => void;
+  missingOnly?: boolean;
 }) {
-  return (
-    <Panel title="筛选条件">
+  const search = <Field label="番号、标题或目录">
+    <Input value={query.q || ""} onChange={(e) => update({ q: e.target.value })} />
+  </Field>;
+  const fields = <>
       <div className="grid gap-3 py-3 sm:grid-cols-2 lg:grid-cols-4">
         <Field label="资料来源">
           <Select
@@ -26,12 +30,7 @@ export function MaintenanceFilters({
             <option value="effective">NFO 优先，源站补缺</option>
           </Select>
         </Field>
-        <Field label="番号、标题或目录">
-          <Input
-            value={query.q || ""}
-            onChange={(e) => update({ q: e.target.value })}
-          />
-        </Field>
+        {!missingOnly && search}
         <Field label="影片类型（逗号分隔）">
           <Input
             value={query.categories?.join(",") || ""}
@@ -86,7 +85,7 @@ export function MaintenanceFilters({
             onChange={(e) => update({ year_to: num(e.target.value) })}
           />
         </Field>
-        <Field label="磁盘状态">
+        {!missingOnly && <Field label="磁盘状态">
           <Select
             value={query.status || ""}
             onChange={(e) => update({ status: e.target.value })}
@@ -98,7 +97,7 @@ export function MaintenanceFilters({
               </option>
             ))}
           </Select>
-        </Field>
+        </Field>}
         <Field label="NFO 状态">
           <Select
             value={query.nfo_status || ""}
@@ -251,6 +250,16 @@ export function MaintenanceFilters({
           </Check>
         </div>
       </details>
+  </>;
+  return (
+    <Panel title={missingOnly ? "查找缺失记录" : "筛选条件"}>
+      {missingOnly ? <>
+        <div className="max-w-md">{search}</div>
+        <details className="mt-3">
+          <summary className="w-fit cursor-pointer text-sm text-muted">高级筛选</summary>
+          {fields}
+        </details>
+      </> : fields}
       {!!query.video_ids?.length && (
         <p className="pb-2 text-sm">
           限定 {query.video_ids.length} 部从影片页选入的影片{" "}

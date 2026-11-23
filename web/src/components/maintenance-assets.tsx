@@ -18,9 +18,12 @@ interface Props {
       extra_bytes: number;
     };
     isFetching: boolean;
+    isError: boolean;
   };
   libs: Library[];
   selectedCount: number;
+  missingOnly?: boolean;
+  emptyHint?: string;
   chosen: (id: number) => boolean;
   toggle: (id: number) => void;
   setBinding: (asset: Asset) => void;
@@ -33,6 +36,8 @@ export function MaintenanceAssets({
   assets,
   libs,
   selectedCount,
+  missingOnly = false,
+  emptyHint,
   chosen,
   toggle,
   setBinding,
@@ -41,24 +46,26 @@ export function MaintenanceAssets({
   selectAll,
   clearSelection,
 }: Props) {
+  const total = assets.data?.total;
+  const hasResults = Boolean(total) && !assets.isFetching && !assets.isError;
   return (
     <Panel
-      title={`本地副本 · ${fmtNum(assets.data?.total)} 项`}
+      title={`${missingOnly ? "2. 选择缺失记录" : "本地副本"}${total === undefined || assets.isError ? "" : ` · ${fmtNum(total)} 项`}`}
       actions={
         <>
-          <Button size="sm" onClick={selectAll}>
-            选择全部筛选结果
+          <Button size="sm" disabled={!hasResults || selectedCount === total} onClick={selectAll}>
+            选择全部筛选结果{hasResults ? `（${fmtNum(total)}）` : ""}
           </Button>
-          <Button size="sm" onClick={clearSelection}>
+          <Button size="sm" disabled={!selectedCount} onClick={clearSelection}>
             取消选择
           </Button>
         </>
       }
     >
-      <p className="py-2 text-sm">
-        选中 {fmtNum(selectedCount)} 个副本；筛选占用{" "}
-        {fmtBytes(assets.data?.bytes || 0)}，额外剧照{" "}
-        {fmtBytes(assets.data?.extra_bytes || 0)}。修改筛选后重新选择。
+      <p className="py-2 text-sm" role="status">
+        {missingOnly ? `已选 ${fmtNum(selectedCount)} 条。可勾选单条、当前页或全部筛选结果。` : <>
+          选中 {fmtNum(selectedCount)} 个副本；筛选占用 {fmtBytes(assets.data?.bytes || 0)}，额外剧照 {fmtBytes(assets.data?.extra_bytes || 0)}。
+        </>}修改筛选后需重新选择。
       </p>
       <Table className="min-w-[56rem] table-fixed">
         <colgroup>
@@ -71,6 +78,7 @@ export function MaintenanceAssets({
           <tr>
             <Th>
               <Check
+                disabled={!assets.data?.items.length || !hasResults}
                 checked={
                   !!assets.data?.items.length &&
                   assets.data.items.every((a) => chosen(a.id))
@@ -92,7 +100,7 @@ export function MaintenanceAssets({
           {assets.data?.items.map((a) => (
             <tr key={a.id}>
               <Td className="align-top">
-                <Check checked={chosen(a.id)} onChange={() => toggle(a.id)}>
+                <Check checked={chosen(a.id)} disabled={!hasResults} onChange={() => toggle(a.id)}>
                   {a.id}
                 </Check>
               </Td>
@@ -159,7 +167,7 @@ export function MaintenanceAssets({
           ))}
           {!assets.data?.items.length && (
             <EmptyRow cols={4}>
-              {assets.isFetching ? "读取中…" : "没有符合条件的已扫描副本"}
+              {emptyHint || (assets.isError ? "读取列表失败，请刷新结果后重试。" : assets.isFetching ? "读取中…" : "没有符合条件的已扫描副本")}
             </EmptyRow>
           )}
         </tbody>

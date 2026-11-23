@@ -16,7 +16,7 @@ export function MaintenanceScan({ jobs }: { jobs: MaintenanceJob[] }) {
           <span>扫描 #{job.id} · {job.status === "running" ? phase : maintenanceStatus[job.status] || job.status}
             {state.library_name && ` · ${state.library_name}（${state.library_index}/${state.library_total}）`}
           </span>
-          <Button size="sm" onClick={() => navigate("jobs", { q: String(job.id) })}>{["running", "paused"].includes(job.status) ? "任务详情 / 暂停 / 取消" : "任务详情"}</Button>
+          <Button size="sm" onClick={() => navigate("jobs", { job: String(job.id) })}>查看扫描任务</Button>
         </div>
         {state.root && <p className="mt-2 break-all">目录：{state.root}</p>}
         {state.current_path && <p className="break-all text-xs text-muted">当前位置：{state.current_path}</p>}
@@ -25,7 +25,7 @@ export function MaintenanceScan({ jobs }: { jobs: MaintenanceJob[] }) {
         {state.updated_at && <p className="text-xs text-muted">最近进度：{fmtTime(state.updated_at)} · 本轮已用时 {state.elapsed_seconds || 0} 秒</p>}
         {!!state.failed_roots && <p className="text-err">{state.failed_roots} 个目录扫描失败，结果不完整。</p>}
         {state.root_errors?.map((error) => <p key={error.root} className="break-all text-xs text-err">{error.root}：{error.error}</p>)}
-        <p className="mt-1 text-xs text-muted">完整扫描后发布本地资料；扫描期间保留上次结果。</p>
+        {active.length > 0 && <p className="mt-1 text-xs text-muted">每个库扫描完成后更新该库的结果。</p>}
       </div>;
     })}
   </div>;

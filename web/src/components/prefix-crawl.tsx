@@ -13,10 +13,10 @@ import { EmptyRow, Table, Td, Th } from "@/components/ui/data";
 interface PrefixStat {prefix: string; total: number; covered: number; missing: number; removed: number; sample: string}
 interface Statistics {scope_id: string; site: string; total: number; unrecognized: number; items: PrefixStat[]}
 
-export function PrefixCrawl({filter, ids}: {filter: Record<string, unknown>; ids: number[]}) {
+export function PrefixCrawl({filter, ids, disabled}: {filter: Record<string, unknown>; ids: number[]; disabled?: boolean}) {
   const [open, setOpen] = useState(false);
   return <>
-    <Button onClick={() => setOpen(true)}>统计前缀并批量抓取</Button>
+    <Button disabled={disabled} onClick={() => setOpen(true)}>统计前缀并批量抓取</Button>
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent title="按前缀批量抓取" className="max-h-[90vh] overflow-auto sm:max-w-4xl">
         {open && <PrefixForm filter={filter} ids={ids} onDone={() => setOpen(false)} />}

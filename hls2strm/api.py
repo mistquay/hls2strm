@@ -129,6 +129,7 @@ async def status(request: Request):
         "output_dir": str(c.store.output_dir),
         "public_base_url": c.store.public_base_url,
         "play_mode": c.store.current.play_mode,
+        "output_sync": await output_sync.view(c.db),
         "now": int(time.time()),
     }
 
@@ -293,7 +294,7 @@ async def _create_job(body: JobCreate, request: Request):
 
 @router.get("/jobs")
 async def list_jobs(request: Request, limit: int = 50, offset: int = 0,
-                    status: Literal["", "active", "problem", "done"] = "", kind: str = "", q: str = "", paged: bool = False):
+                    status: Literal["", "active", "review", "problem", "done"] = "", kind: str = "", q: str = "", paged: bool = False):
     db = _ctx(request).db
     jobs = await db.list_jobs(limit=max(1,min(limit, 200)), offset=max(0,offset), status=status, kind=kind, q=q)
     ids = tuple(j["id"] for j in jobs)

@@ -36,7 +36,7 @@ export async function rewriteAll(run: Run, lib: Library | null = null) {
   if (!ok) return;
   await run(() => api.post<{ id: number }>("/api/jobs", { kind: "rewrite", library_id: lib?.id ?? null }), {
     success: r => `已创建重写任务 #${r.id}`,
-    invalidate: [["status"], ["jobs"]],
+    invalidate: [["status"], ["jobs"], ["settings"]],
   });
 }
 
@@ -92,6 +92,6 @@ export async function runSubscription(run: Run, sub: { id: number; name: string 
     return;
   await run(() => api.post<{ job_id: number }>(`/api/subscriptions/${sub.id}/run?mode=${mode}`), {
     success: r => `已创建任务 #${r.job_id}`,
-    invalidate: [["status"], ["subscriptions"], ["jobs"]],
+    invalidate: [["status"], ["subscriptions"], ["schedules"], ["schedule-history"], ["jobs"]],
   });
 }

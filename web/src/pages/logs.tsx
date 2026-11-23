@@ -2,10 +2,13 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Eraser, Search } from "lucide-react";
 import { useMemo, useState } from "react";
 import { LogLines } from "@/components/log-lines";
+import { JobLogs } from "@/components/job-history";
+import { QueryNotice } from "@/components/common";
 import { Button } from "@/components/ui/button";
-import { Dot } from "@/components/ui/data";
+import { Dot, Mono, Panel } from "@/components/ui/data";
 import { Check, Input, Segmented, Select } from "@/components/ui/form";
-import { api, type LogArea } from "@/lib/api";
+import { api, type Job, type LogArea } from "@/lib/api";
+import { routeHref } from "@/lib/console-navigation";
 import { areaOf, clearLogs, LEVELS, useLogs } from "@/lib/logs";
 import { useRun } from "@/lib/queries";
 import { replaceParams, useRoute } from "@/lib/route";
@@ -23,17 +26,43 @@ interface Level {
 }
 
 export default function Logs() {
+  const { params } = useRoute();
+  const job = Number(params.get("job"));
+  return Number.isSafeInteger(job) && job > 0 ? <TaskLogView key={job} jobId={job} /> : <LiveLogs />;
+}
+
+function TaskLogView({ jobId }: { jobId: number }) {
+  const query = useQuery({ queryKey: ["jobs", "detail", jobId], queryFn: ({signal}) => api.get<Job>(`/api/jobs/${jobId}?summary=true`, signal),
+    refetchInterval: state => ["done", "cancelled"].includes(state.state.data?.status ?? "") ? false : 3000 });
+  return <Panel title={`任务日志 · #${jobId}`} actions={<>
+    <Button asChild size="sm"><a href={routeHref("jobs", {job: String(jobId)})}>返回任务详情</a></Button>
+    <Button asChild size="sm"><a href={routeHref("logs", {area: "task"})}>查看实时任务日志流</a></Button>
+  </>}>
+    <QueryNotice query={query} label={`任务 #${jobId}`} />
+    {query.data && <><p className="mb-3 text-sm text-muted">{query.data.name} · 按任务编号读取已保存的执行日志，不受实时日志缓冲影响。</p>
+      <JobLogs job={query.data} taskId={null} onClear={() => {}} /></>}
+  </Panel>;
+}
+
+function LiveLogs() {
   const { items, connected } = useLogs();
   const { params } = useRoute();
   const area = (AREAS.find(a => a.value === params.get("area"))?.value ?? "") as "" | LogArea;
+  const request = params.get("request") ?? "";
+  const kw = params.get("q") ?? "";
+  const setParam = (key: string, value: string) => {
+    const next = new URLSearchParams(params);
+    if (value) next.set(key, value); else next.delete(key);
+    replaceParams(next);
+  };
   const setArea = (v: "" | LogArea) => {
     const p = new URLSearchParams(params);
     if (v) p.set("area", v);
     else p.delete("area");
     replaceParams(p);
   };
-  const [show, setShow] = useState("INFO");
-  const [kw, setKw] = useState("");
+  const [levelFilter, setShow] = useState<string>();
+  const show = levelFilter ?? (request ? "" : "INFO");
   const [follow, setFollow] = useState(true);
   const run = useRun();
   const qc = useQueryClient();
@@ -54,12 +83,17 @@ export default function Logs() {
   const shown = useMemo(() => {
     const min = LEVELS[show] ?? 0;
     const k = kw.trim().toLowerCase();
-    return items.filter(l => (!area || areaOf(l) === area) && (LEVELS[l.level] ?? 0) >= min
-      && (!k || l.msg.toLowerCase().includes(k) || l.name.includes(k)));
-  }, [items, area, show, kw]);
+    return items.filter(l => (!area || areaOf(l) === area) && (!request || l.request_id === request)
+      && (LEVELS[l.level] ?? 0) >= min && (!k || l.msg.toLowerCase().includes(k) || l.name.toLowerCase().includes(k)));
+  }, [items, area, show, kw, request]);
 
   return (
     <div className="flex h-[calc(100vh-88px)] min-h-[420px] flex-col gap-3">
+      {request && <div className="flex flex-wrap items-center gap-2 text-sm">
+        <span className="min-w-0 break-all">仅显示请求 <Mono>{request}</Mono>，不是完整播放会话。</span>
+        <Button size="sm" onClick={() => setParam("request", "")}>清除请求筛选</Button>
+        <Button size="sm" asChild><a href={routeHref("play-history")}>返回播放记录</a></Button>
+      </div>}
       <div className="flex flex-wrap items-center gap-2">
         <Segmented
           value={area}
@@ -85,7 +119,7 @@ export default function Logs() {
         </Select>
         <div className="relative min-w-[200px] flex-1">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted" />
-          <Input value={kw} onChange={e => setKw(e.target.value)} placeholder="过滤：番号、站点、模块名…" className="pl-8" aria-label="过滤关键字" />
+          <Input value={kw} onChange={e => setParam("q", e.target.value)} placeholder="过滤：番号、站点、模块名…" className="pl-8" aria-label="过滤关键字" />
         </div>
         <Check checked={follow} onChange={setFollow}>
           自动滚到最新
@@ -94,12 +128,13 @@ export default function Logs() {
           <Dot tone={connected ? "ok" : "err"} pulse={connected} />
           {connected ? "实时" : "断开"}
         </span>
-        <Button size="sm" variant="ghost" onClick={clearLogs} title="只清空这个页面上显示的">
+        <Button size="sm" variant="ghost" onClick={clearLogs} title="只清空本浏览器的显示缓存，不删除服务端日志">
           <Eraser />
-          清空
+          清空页面显示
         </Button>
       </div>
       <LogLines items={shown} follow={follow} className="min-h-0 flex-1 rounded-lg border border-line bg-panel" />
+      {request && !shown.length && <p className="text-sm text-muted">实时缓冲中暂无匹配日志。旧请求或未记录的级别可能只能在服务端日志中查询。</p>}
       <p className="text-xs text-muted">
         显示 {shown.length} / {items.length} 条（播放、任务、系统各留最近 3000 条，抓取刷屏不会挤掉播放日志；完整日志在数据目录的 logs/hls2strm.log）。
       </p>

@@ -1,4 +1,5 @@
 import { MaintenanceFilters } from "@/components/maintenance-filters";
+import { ChevronDown } from "lucide-react";
 import { MaintenanceOptions } from "@/components/maintenance-options";
 import { MaintenanceAssets } from "@/components/maintenance-assets";
 import { MaintenanceSpace, type Root } from "@/components/maintenance-space";
@@ -12,7 +13,8 @@ import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { useLibraries, useRun } from "@/lib/queries";
 import { replaceParams, useRoute } from "@/lib/route";
-import { cleanupDefaults, managementLibraryIds, managementParams, managementTabs, managementView, type ManagementView } from "@/lib/library-management";
+import { routeHref } from "@/lib/console-navigation";
+import { cleanupDefaults, cleanupPreviewBlock, managementLibraryIds, managementParams, managementTabs, managementToolGroups, managementView, scanMatchesLibraries, type ManagementView } from "@/lib/library-management";
 import {
   type Asset,
   type AssetFilter,
@@ -26,7 +28,7 @@ import { MaintenancePreview } from "@/components/maintenance-preview";
 import { Button } from "@/components/ui/button";
 import { Check, Select } from "@/components/ui/form";
 import { Panel, Table, Td, Th } from "@/components/ui/data";
-import { Dialog } from "@/components/ui/overlay";
+import { Dialog, Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/overlay";
 
 interface Exclusion {
   video_id: number;
@@ -41,19 +43,36 @@ interface Exclusion {
 export default function Maintenance() {
   const route = useRoute();
   const view = managementView(route.params);
+  const viewLabel = managementTabs.find(([key]) => key === view)?.[1];
   const scope = ["library", "libraries", "ids", "filter"].map(key => route.params.get(key) || "").join("|");
-  const resetScope = ["metadata", "strm"].includes(view) && ["libraries", "ids", "filter"].some(key => route.params.has(key));
+  const resetScope = (["metadata", "strm"].includes(view) && ["libraries", "ids", "filter"].some(key => route.params.has(key)))
+    || (view === "unavailable" && route.params.has("filter"));
   return <div className="space-y-4">
-    <nav aria-label="媒体库管理" className="flex flex-wrap gap-2">
-      {managementTabs.map(([key, label]) => <Button key={key} aria-current={view === key ? "page" : undefined}
-        variant={view === key ? "primary" : "outline"} onClick={() => replaceParams(managementParams(route.params, key))}>{label}</Button>)}
+    <nav aria-label="媒体库工具" className="flex flex-wrap items-center gap-2">
+      <Button asChild variant={view === "center" ? "primary" : "outline"}>
+        <a href={routeHref("maintenance", managementParams(route.params, "center"))} aria-current={view === "center" ? "page" : undefined}>操作指南</a>
+      </Button>
+      {managementToolGroups.map(group => {
+        const active = group.views.some(key => key === view);
+        return <Menu key={group.label}>
+          <MenuTrigger asChild><Button variant={active ? "primary" : "outline"}>{group.label}<ChevronDown /></Button></MenuTrigger>
+          <MenuContent align="start">
+            {group.views.map(key => <MenuItem key={key} asChild>
+              <a href={routeHref("maintenance", managementParams(route.params, key))} aria-current={view === key ? "page" : undefined}>{managementTabs.find(([tab]) => tab === key)?.[1]}</a>
+            </MenuItem>)}
+          </MenuContent>
+        </Menu>;
+      })}
+      {view !== "center" && <span className="text-sm text-muted">当前工具：{viewLabel}</span>}
     </nav>
-    {resetScope ? <Panel title="此工具不按影片筛选执行"><p className="mb-4 text-sm">资料补全按单个库、STRM 工具按扫描目录执行，不能套用带入的影片筛选或多库选择。为避免扩大操作范围，请明确清除原筛选后再选择目标。</p><Button onClick={() => {
+    {resetScope ? <Panel title="此工具不按影片筛选执行"><p className="mb-4 text-sm">{view === "unavailable"
+      ? "无可用源归档只能按库或明确选中的影片核查，不支持套用影片库的动态筛选。请返回影片库明确勾选，或清除原筛选后重新选择目标库。"
+      : "资料补全按单个库、STRM 工具按扫描目录执行，不能套用带入的影片筛选或多库选择。为避免扩大操作范围，请明确清除原筛选后再选择目标。"}</p><Button onClick={() => {
       const params = new URLSearchParams(route.params);
-      for (const key of ["libraries", "ids", "filter", "job"]) params.delete(key);
+      for (const key of view === "unavailable" ? ["filter", "job"] : ["libraries", "ids", "filter", "job"]) params.delete(key);
       replaceParams(params);
     }}>清除原筛选，重新选择目标</Button></Panel> : view === "center" ? <LibraryManagementHome /> : view === "metadata" ? <MetadataFallback /> : view === "strm" ? <Strm key={scope} /> :
-      <MaintenanceWorkspace key={scope} view={view} />}
+      <MaintenanceWorkspace key={`${scope}:${view === "differences"}`} view={view} />}
   </div>;
 }
 
@@ -62,6 +81,7 @@ function MaintenanceWorkspace({view}: {view: ManagementView}) {
   const run = useRun();
   const queryClient = useQueryClient();
   const { data: libs = [] } = useLibraries(true);
+  const missingOnly = view === "differences";
   const [query, setQuery] = useState<AssetFilter>(() => {
     let video: Record<string, unknown> = {};
     try {
@@ -112,7 +132,7 @@ function MaintenanceWorkspace({view}: {view: ManagementView}) {
   });
   const action = route.params.get("action");
   useEffect(() => {
-    setCleanup(c => ({...c, ...cleanupDefaults(view, action)}));
+    setCleanup(c => ({...c, ...cleanupDefaults(view, action), allow_empty: false}));
     setQuery(q => ({...q, status: view === "differences" ? "missing" : ""}));
     setPage(0);
   }, [view, action]);
@@ -152,14 +172,15 @@ function MaintenanceWorkspace({view}: {view: ManagementView}) {
       }>(`/api/maintenance/assets/query?offset=${page * 50}`, query),
     enabled: !["history", "space", "unavailable", "metadata"].includes(view),
   });
-  const completedScan = overview.data?.jobs.find((job) => job.kind === "maintenance_scan" && job.status === "done")?.id;
+  const finishedScan = overview.data?.jobs.find((job) => job.kind === "maintenance_scan" && ["done", "cancelled"].includes(job.status)
+    && scanMatchesLibraries(job.params.library_ids, query.library_ids))?.id;
   useEffect(() => {
-    if (!completedScan) return;
+    if (!finishedScan) return;
     void queryClient.invalidateQueries({ queryKey: ["maintenance-assets"] });
     setSelection(new Set());
     setAll(false);
     setExcluded(new Set());
-  }, [completedScan, queryClient]);
+  }, [finishedScan, queryClient]);
   const bans = useQuery({
     queryKey: ["maintenance-exclusions", page],
     queryFn: () =>
@@ -210,7 +231,7 @@ function MaintenanceWorkspace({view}: {view: ManagementView}) {
     ); } finally { setScanSubmitting(false); }
   };
   const preview = async () => {
-    if (!all && !selection.size) return;
+    if (previewBlocked) return;
     setBusy(true);
     try {
       await run(async () => {
@@ -266,20 +287,31 @@ function MaintenanceWorkspace({view}: {view: ManagementView}) {
   const selectedCount = all
     ? Math.max(0, (assets.data?.total || 0) - excluded.size)
     : selection.size;
-  const activeScan = overview.data?.jobs.some((j) => j.kind === "maintenance_scan" && ["running", "paused"].includes(j.status));
+  const scopeLibs = libs.filter(lib => !query.library_ids?.length || query.library_ids.includes(lib.id));
+  const activeScan = overview.data?.jobs.find(j => j.kind === "maintenance_scan" && ["running", "paused"].includes(j.status));
+  const previewLibraries = cleanup.scope === "global" ? undefined : query.library_ids;
+  const scanStatus = activeScan && scanMatchesLibraries(activeScan.params.library_ids, previewLibraries) ? activeScan.status : undefined;
+  const rootsByLibrary = new Map(overview.data?.roots.map(root => [root.library_id, root]));
+  const previewBlocked = cleanupPreviewBlock({
+    busy,
+    loading: assets.isFetching || (missingOnly && overview.isPending),
+    failed: assets.isError,
+    reconcile: cleanup.action === "reconcile",
+    scanStatus: scanSubmitting ? "running" : scanStatus,
+    scanFailed: scopeLibs.some(lib => rootsByLibrary.get(lib.id)?.health === "unavailable"),
+    unscanned: Boolean(overview.data) && scopeLibs.some(lib => !rootsByLibrary.has(lib.id)),
+    total: assets.data?.total,
+    selectedCount,
+  });
   return (
     <div className="space-y-4">
-      {view === "differences" && <Panel title="手动删除之后：先确认缺失，不要先补回"><div className="space-y-2 text-sm">
-        <p>先确认挂载在线，再“扫描磁盘与 NFO”。下方默认只列缺失记录，动作默认“磁盘已删，同步记录”：不再次删除磁盘文件，保留“停止收录”才能防止后续重新添加。</p>
-        <p className="text-warn">如果只是移动或改名，先回“操作指南”选择同步位置/纳管；不要把库外或另一库里的文件误认为已删除。经常手动删除时，先成功盘点并启用“缺失先等待确认”。</p>
-      </div></Panel>}
       <Panel
-        title="维护范围"
+        title={missingOnly ? "1. 选择库并扫描磁盘" : "维护范围"}
         actions={
           <>
             {view !== "unavailable" && <>
-              <Button disabled={scanSubmitting || activeScan} onClick={() => scan()}>扫描磁盘与 NFO</Button>
-              <Button disabled={scanSubmitting || activeScan} onClick={() => scan(true)}>强制重读 NFO</Button>
+              <Button variant={missingOnly ? "primary" : "outline"} disabled={scanSubmitting || !!activeScan} onClick={() => scan()}>{scanSubmitting ? "提交扫描中…" : "扫描磁盘与 NFO"}</Button>
+              {!missingOnly && <Button disabled={scanSubmitting || !!activeScan} onClick={() => scan(true)}>强制重读 NFO</Button>}
             </>}
             <Button onClick={() => run(async () => {}, refresh)}>
               刷新结果
@@ -287,6 +319,7 @@ function MaintenanceWorkspace({view}: {view: ManagementView}) {
           </>
         }
       >
+        {missingOnly && <p className="text-sm">挂载正常、主 STRM 已确认删除后再扫描。仅移动或改名时，请从「操作指南」进入同步位置或纳管，不要按删除处理。</p>}
         <div className="flex flex-wrap gap-4 py-3">
           {libs.map((lib) => (
             <Check
@@ -313,7 +346,7 @@ function MaintenanceWorkspace({view}: {view: ManagementView}) {
             : "。已配置外部整理目录时只扫描外部整理目录，未配置才扫描输出目录。NFO 读取不改写文件；源站资料与本地资料分别保留。扫描完成后自动刷新结果。"}
         </p>
         <div className="space-y-1 pb-3 text-xs text-muted">
-          {libs.filter((lib) => !query.library_ids?.length || query.library_ids.includes(lib.id)).map((lib) => (
+          {scopeLibs.map((lib) => (
             <p key={lib.id} className="break-all">{lib.name} · {lib.external_root ? "外部整理目录" : "输出目录"}：{lib.external_root || lib.root}</p>
           ))}
         </div>
@@ -337,7 +370,7 @@ function MaintenanceWorkspace({view}: {view: ManagementView}) {
           <p>提交后可关闭弹窗，任务继续后台运行。完成后从下方任务记录打开原预览，无需一直等待或重新扫描；同范围核查未结束时再次点击会打开原任务。</p>
           {!!query.video_ids?.length && <p>仅核查从影片库带入的 {query.video_ids.length} 部影片。</p>}
           <div className="flex flex-wrap gap-2">
-            <Button variant="primary" disabled={busy || activeScan || !!overview.error} onClick={unavailablePreview}>
+            <Button variant="primary" disabled={busy || !!activeScan || !!overview.error} onClick={unavailablePreview}>
               {busy ? "提交中…" : "只读核查并生成归档预览"}
             </Button>
             <Button onClick={() => document.getElementById("unavailable-tasks")?.scrollIntoView({ behavior: "smooth", block: "start" })}>查看任务记录</Button>
@@ -346,39 +379,13 @@ function MaintenanceWorkspace({view}: {view: ManagementView}) {
       </Panel><MaintenanceJobs category="unavailable" onJob={setJobId} /></>}
       {!["space", "history", "unavailable"].includes(view) && (
         <>
-          <MaintenanceFilters query={query} update={update} />
-          {view === "differences" && (
-            <Panel title="缺失处理策略">
-              <div className="space-y-2 py-3">
-                {libs
-                  .filter(
-                    (l) =>
-                      !query.library_ids?.length ||
-                      query.library_ids.includes(l.id),
-                  )
-                  .map((lib) => (
-                    <div className="flex items-center gap-3" key={lib.id}>
-                      <span>{lib.name}</span>
-                      <Select
-                        value={lib.missing_policy || "restore"}
-                        onChange={(e) => policy(lib.id, e.target.value)}
-                      >
-                        <option value="restore">按现有设置补回</option>
-                        <option value="review">缺失先等待确认</option>
-                      </Select>
-                    </div>
-                  ))}
-                <p className="text-xs text-muted">
-                  未成功扫描、挂载异常、整库突然为空都不会自动退库。影片改名或移动按
-                  STRM 内容找回。
-                </p>
-              </div>
-            </Panel>
-          )}
+          <MaintenanceFilters query={query} update={update} missingOnly={missingOnly} />
           <MaintenanceAssets
             assets={assets}
             libs={libs}
             selectedCount={selectedCount}
+            missingOnly={missingOnly}
+            emptyHint={missingOnly && !assets.data?.total ? previewBlocked : undefined}
             chosen={chosen}
             toggle={toggle}
             setBinding={setBinding}
@@ -399,8 +406,23 @@ function MaintenanceWorkspace({view}: {view: ManagementView}) {
             setCleanup={setCleanup}
             busy={busy}
             selectedCount={selectedCount}
+            blocked={previewBlocked}
+            reconcileOnly={missingOnly}
             preview={preview}
           />}
+          {missingOnly && <details className="rounded-lg border border-line bg-panel px-4 py-3 text-sm">
+            <summary className="w-fit cursor-pointer font-medium">缺失处理策略</summary>
+            <div className="mt-3 space-y-3">
+              <p className="text-muted">经常手动删除的库，建议先完成一次正常扫描，再启用「缺失先等待确认」，避免自动补回。</p>
+              {scopeLibs.map(lib => <label className="flex flex-wrap items-center gap-3" key={lib.id}>
+                <span>{lib.name}</span>
+                <Select value={lib.missing_policy || "restore"} onChange={(e) => policy(lib.id, e.target.value)}>
+                  <option value="restore">按现有设置补回</option>
+                  <option value="review">缺失先等待确认</option>
+                </Select>
+              </label>)}
+            </div>
+          </details>}
           {view === "assets" && <p className="text-sm text-muted">本页仅盘点与查看资料，不展示删除动作。需要处理所选影片时，进入上方“清理文件”；手动删除后需要清理失效关联则进入“手动删除后”。</p>}
         </>
       )}

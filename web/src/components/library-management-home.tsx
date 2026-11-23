@@ -14,8 +14,10 @@ export function LibraryManagementHome() {
   const libraries = useLibraries(true);
   const run = useRun();
   const [search, setSearch] = useState("");
-  const [scenarioId, setScenario] = useState<string>("moved");
-  const [group, setGroup] = useState("all");
+  const [scenarioId, setScenario] = useState<string>("deleted");
+  const requestedOperation = libraryOperations.find(op => op.id === route.params.get("operation"));
+  const [group, setGroup] = useState("inspect");
+  const activeGroup = requestedOperation?.group ?? group;
   const libs = libraries.data || [];
   const scope = route.params.get("library") || "";
   const lib = libs.find(l => String(l.id) === scope);
@@ -23,8 +25,9 @@ export function LibraryManagementHome() {
   const invalid = !!scope && !lib;
   const multiScope = route.params.has("libraries");
   const scenario = fileScenarios.find(s => s.id === scenarioId)!;
-  const filtered = libraryOperations.filter(op => (group === "all" || op.group === group)
-    && `${op.title} ${op.alias} ${op.when} ${op.effects}`.toLowerCase().includes(search.trim().toLowerCase()));
+  const filtered = libraryOperations.filter(op => search.trim()
+    ? `${op.title} ${op.alias} ${op.when} ${op.effects}`.toLowerCase().includes(search.trim().toLowerCase())
+    : activeGroup === "all" || op.group === activeGroup);
 
   const reason = (op: LibraryOperation) => {
     if (libraries.isPending) return "正在读取库配置";
@@ -50,7 +53,7 @@ export function LibraryManagementHome() {
   };
   const suggested = libraryOperations.find(o => o.id === (scenario.id === "moved" && lib && !lib.external_dir ? "scan" : scenario.operation))!;
   return <div className="space-y-4">
-    <Panel title="先选范围，再选操作" actions={<Button onClick={() => navigate("libraries")}>库配置与订阅</Button>}>
+    <Panel title="先选范围，再选操作" actions={<Button onClick={() => navigate("libraries")}>输出库配置</Button>}>
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
         <Field label="本页库级操作范围"><Select value={scope} onChange={e => {
           const params = new URLSearchParams(route.params);
@@ -72,15 +75,22 @@ export function LibraryManagementHome() {
         const params = new URLSearchParams(route.params); params.delete("ids"); params.delete("filter"); params.delete("libraries"); replaceParams(params);
       }}>清除原筛选，使用当前库级范围</Button>}>当前链接带有影片筛选或多库选择。本页的重写/归库等不是仅处理这些影片，已暂时禁用，避免误扩大范围；可返回“盘点与资料”继续处理原选择范围。</Notice>}
     </Panel>
+    {requestedOperation && <Notice tone={requestedOperation.danger ? "warn" : "info"} actions={<Button variant="primary" disabled={run.busy || !!reason(requestedOperation)} onClick={() => go(requestedOperation.id)}>{requestedOperation.button}</Button>}>
+      <p className="font-semibold">{requestedOperation.title}</p><p className="mt-1">{requestedOperation.effects}</p>
+      <p className="mt-1 text-xs text-muted">{reason(requestedOperation) || requestedOperation.boundary}</p>
+    </Notice>}
     <Panel title={<span className="inline-flex items-center gap-2"><FolderSearch className="size-4" />文件变动后，应该用哪个？</span>}>
       <div className="flex flex-wrap gap-2">{fileScenarios.map(s => <Button key={s.id} variant={scenarioId === s.id ? "primary" : "outline"} aria-pressed={scenarioId === s.id} onClick={() => setScenario(s.id)}>{s.title}</Button>)}</div>
       <ol className="my-4 grid list-none gap-3 lg:grid-cols-3">{scenario.steps.map((text, index) => <li key={text} className="flex gap-3 rounded-md border border-line bg-panel-2/40 p-3 text-sm leading-relaxed"><span className="font-mono text-accent">0{index + 1}</span><span>{text}</span></li>)}</ol>
       <div className="flex flex-wrap items-center gap-3"><Button disabled={run.busy || !!reason(suggested)} onClick={() => go(suggested.id)}>{suggested.button}<ArrowRight className="size-4" /></Button><span className="text-xs text-muted">{reason(suggested) || "只进入下一步或打开确认，不会因为选择场景立即删除文件。"}</span></div>
     </Panel>
     <Notice tone="warn"><span className="inline-flex items-center gap-2 font-medium"><ShieldAlert className="size-4 shrink-0" />先区分“删文件”和“删记录”</span><p className="mt-2">手动删盘上的文件不会自动退库，也可能被订阅补回。回收会搬文件，保留 0 天或选择永久删除则无法恢复；归档移到库外但不自动过期。媒体库文件变动后还需 Emby/Jellyfin 自己刷新。</p></Notice>
-    <Panel title="操作速查 · 展开查看具体文件影响">
-      <div className="mb-4 grid gap-3 sm:grid-cols-2"><Field label="查找操作"><Input value={search} onChange={e => setSearch(e.target.value)} placeholder="例如：重写、纳管、手动删除、回收" /></Field>
-        <Field label="操作分组"><Select value={group} onChange={e => setGroup(e.target.value)}><option value="all">全部操作</option>{Object.entries(operationGroups).map(([id, title]) => <option key={id} value={id}>{title}</option>)}</Select></Field></div>
+    <Panel title="按用途找工具">
+      <div className="mb-4 flex flex-wrap items-end gap-3"><Field label="查找操作（搜索所有分组）" className="w-full sm:max-w-xs"><Input value={search} onChange={e => setSearch(e.target.value)} placeholder="例如：重写、纳管、手动删除、回收" /></Field>
+        <Field label="速查范围"><Select value={search.trim() ? "all" : activeGroup} onChange={event => {
+            const params = new URLSearchParams(route.params); params.delete("operation"); replaceParams(params);
+            setGroup(event.target.value); setSearch("");
+          }}><option value="all">全部操作</option>{Object.entries(operationGroups).map(([id, title]) => <option key={id} value={id}>{title}</option>)}</Select></Field></div>
       {Object.entries(operationGroups).map(([key, title]) => {
         const operations = filtered.filter(op => op.group === key);
         return !operations.length ? null : <section className="mb-5 last:mb-0" key={key}>
