@@ -145,7 +145,7 @@ async def ingest(engine, job, task, site, prefix, page, item):
         return
     if hit["new_video"] and params["mode"] == "expand":
         lib = engine._library(params["library_id"])
-        if await db.in_libraries(vid, lib["excludes"]):
+        if await engine.excluded_from(vid, lib):
             await db.history.output_result(job["id"], vid, excluded=True)
             await db._write("UPDATE prefix_hits SET outcome='excluded' WHERE job_id=? AND site=? AND source_key=?", (job["id"], site.name, item.key), invalidate=False)
             return

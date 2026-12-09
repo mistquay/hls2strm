@@ -50,7 +50,7 @@ from .sites import SITES, Site, SourceDetail, SourceItem, find_by_code, get_site
 from .source_policy import eligible
 from .strm_manage import StrmManager
 from .subscription_schedule import has_schedule
-from .trash import inside, prune, retire
+from .trash import TRASH_DIR, inside, prune, retire
 from .writer import VERSION_STYLES, OutputWriter, cover_path, sanitize
 from .workers import run_worker
 
@@ -439,6 +439,26 @@ class Engine:
             raise ValueError(f"输出库 #{library_id} 不存在")
         return lib
 
+    def edition_specs(self, lib: dict, libs: dict | None = None) -> list[tuple[int, str, str]]:
+        """库的版本排除库，换成数据库查询用的 [(库 id, 整理目录前缀, 回收区前缀)]（见 Database._edition_match）。"""
+        libs = self.libs if libs is None else libs
+        specs = []
+        for lid in lib.get("edition_excludes") or ():
+            other = libs.get(lid)
+            root = self.writer.external_root(other) if other else None
+            if root is not None:  # 保存时已要求是外部整理库；以后清掉了整理目录就不再起作用
+                specs.append((lid, str(root) + os.sep, str(root / TRASH_DIR) + os.sep))
+        return specs
+
+    async def edition_blocked(self, video_id: int, lib: dict) -> bool:
+        """同番号的其他版本已在 lib 的版本排除库里写出并整理好：本库不收。"""
+        specs = self.edition_specs(lib)
+        return bool(specs) and await self.db.edition_blocked(video_id, specs)
+
+    async def excluded_from(self, video_id: int, lib: dict) -> bool:
+        """影片因为排除库（按影片）或版本排除库（按番号）不该进 lib。"""
+        return await self.db.in_libraries(video_id, lib["excludes"]) or await self.edition_blocked(video_id, lib)
+
     @guarded
     async def _output_one(self, v: dict, library_id: int, *, cover: bool, old_strm: str | None = None,
                           settle: bool = False, versions: bool | None = None) -> None:
@@ -458,6 +478,8 @@ class Engine:
         lib = self._library(library_id)
         if lib.get("operation_pending") and self.file_changes.owner is not asyncio.current_task():
             raise ValueError(f"输出库有待处理变更，先查看任务 #{lib['operation_job_id']}")
+        if lib.get("edition_excludes") and await self.edition_blocked(v["id"], lib):
+            return  # 同番号的其他版本已在版本排除库整理好：不写（补回、核对、重写、纳管都走这里），归并会把它移出
         if old_strm is None:
             out = await self.db.get_output(v["id"], library_id)
             old_strm = out["strm_path"] if out else ""
@@ -751,9 +773,9 @@ class Engine:
                 # 用户删掉了这部片的源、又没有别的可用源：不收，但算作已知，增量照常停
                 state["known_streak"] = state.get("known_streak", 0) + 1
                 continue
-            if await self.db.in_libraries(v["id"], lib["excludes"]):
+            if await self.excluded_from(v["id"], lib):
                 await self.db.history.output_result(job["id"], v["id"], excluded=True)
-                # 已分到排除库：本库不收，但算作已知，增量照常停
+                # 已分到排除库，或同番号的其他版本已在版本排除库整理好：本库不收，但算作已知，增量照常停
                 state["known_streak"] = state.get("known_streak", 0) + 1
                 continue
             added = await self.db.ensure_output(v["id"], lib_id, crawl_job=job["id"])
@@ -1056,7 +1078,7 @@ class Engine:
         added = 0
         for vid in dict.fromkeys(video_ids):
             v = await self.db.get_video_by_id(vid)
-            if v is None or v["status"] != "active" or await self.db.in_libraries(vid, lib["excludes"]):
+            if v is None or v["status"] != "active" or await self.excluded_from(vid, lib):
                 continue
             if await self.db.ensure_output(vid, library_id):
                 await self._output_one(v, library_id, cover=bool(v["detail_at"]))
@@ -1087,7 +1109,7 @@ class Engine:
             return {"removed":removed,"skipped":int(not removed)}
         lib = self._library(library_id)
         video = await self.db.get_video_by_id(video_id)
-        if video is None or video["status"] != "active" or await self.db.in_libraries(video_id, lib["excludes"]):
+        if video is None or video["status"] != "active" or await self.excluded_from(video_id, lib):
             return {"skipped":1}
         old = await self.db.get_output(video_id, library_id)
         await self.db.ensure_output(video_id, library_id)
@@ -1196,7 +1218,7 @@ class Engine:
         n = 0
         for lib_id, via in libs:
             lib = self.libs.get(lib_id)
-            if v is None or lib is None or await self.db.collection_blocked(video_id, lib_id) or await self.db.in_libraries(video_id, lib["excludes"]):
+            if v is None or lib is None or await self.db.collection_blocked(video_id, lib_id) or await self.excluded_from(video_id, lib):
                 continue
             await self.db.ensure_output(video_id, lib_id, via=via)
             await self._output_one(v, lib_id, cover=False, old_strm=await self._unarchive(lib, v) or None)
@@ -1287,7 +1309,7 @@ class Engine:
         外部工具改了目录、加了后缀也认得出，找到就只更新路径；都找不到才写回收件目录让外部工具再整理一次。
         force：外部整理目录不存在或是空的也写回（「核对」里手动勾选）。
         """
-        if await self.db.collection_blocked(v["id"], lib["id"]):
+        if await self.db.collection_blocked(v["id"], lib["id"]) or await self.edition_blocked(v["id"], lib):
             return "excluded"
         if lib.get("missing_policy") == "review":
             return "review"
@@ -1446,7 +1468,7 @@ class Engine:
             if lib.get("operation_pending") and self.file_changes.owner is not asyncio.current_task():
                 continue
             should = (v["status"] == "active" and match_rule(lib["rule"], v)
-                      and not await self.db.in_libraries(v["id"], lib["excludes"]))
+                      and not await self.excluded_from(v["id"], lib))
             out = await self.db.get_output(v["id"], lib["id"])
             if should and out is None:
                 await self.db.ensure_output(v["id"], lib["id"], via="rule")
@@ -1490,7 +1512,8 @@ class Engine:
             self._settle_wanted = False
             self._settled_at = time.time()
             linked = await self.db.libraries_with_source_outputs()
-            libs = [lib for lib in self._dependency_order() if not lib.get("operation_pending") and (lib["sources"] or lib["excludes"] or lib["id"] in linked)]
+            libs = [lib for lib in self._dependency_order() if not lib.get("operation_pending")
+                    and (lib["sources"] or lib["excludes"] or lib.get("edition_excludes") or lib["id"] in linked)]
             if not libs:
                 return {}
             sub_cutoffs = await self._subscription_cutoffs()
@@ -1513,7 +1536,9 @@ class Engine:
             if out["strm_path"]:
                 await self._remove_files(lib, out["video_id"], out["slug"], out["strm_path"], relocate=True)
             await self.db.delete_output(out["video_id"], lib["id"])
-        pulled = await self.db.pull_from_sources(lib["id"], lib["sources"], lib["excludes"])
+        editions = self.edition_specs(lib)
+        dropped = len(drop) + await self._drop_editions(lib, editions)
+        pulled = await self.db.pull_from_sources(lib["id"], lib["sources"], lib["excludes"], editions)
         written = 0
         for v in await self.db.pending_outputs(lib["id"], self._seen_before(lib, sub_cutoffs)):
             # 归并只在本地跑，不下载封面；封面等下次抓详情时补
@@ -1521,7 +1546,26 @@ class Engine:
             written += 1
             if written % 2000 == 0:
                 log.info("归并「%s」：已写入 %d 部", lib["name"], written)
-        return {"removed": len(drop), "pulled": pulled, "written": written}
+        return {"removed": dropped, "pulled": pulled, "written": written}
+
+    async def _drop_editions(self, lib: dict, editions: list[tuple[int, str, str]]) -> int:
+        """按番号排除：同番号的其他版本已在版本排除库里整理好的，从本库移出（文件处理同其他移出，见 _remove_files）。
+        记录说已整理、磁盘上却找不到兄弟版本的 strm（挂载掉了、被手动删了）时先不动，免得两边都没有。"""
+        removed = 0
+        for out in await self.db.edition_drops(lib["id"], editions):
+            if await self.db.collection_blocked(out["video_id"], lib["id"]):
+                continue
+            if not any([await asyncio.to_thread(os.path.isfile, p) for p in out["siblings"]]):
+                log.info("「%s」按番号排除 %s：兄弟版本的整理文件 %s 不在磁盘上，先不移出", lib["name"], out["slug"],
+                         out["siblings"][0])
+                continue
+            if out["strm_path"]:
+                await self._remove_files(lib, out["video_id"], out["slug"], out["strm_path"], relocate=True)
+            await self.db.delete_output(out["video_id"], lib["id"])
+            removed += 1
+        if removed:
+            log.info("「%s」按番号排除：同番号的其他版本已整理好，移出 %d 部", lib["name"], removed)
+        return removed
 
     async def _subscription_cutoffs(self) -> dict[int, int]:
         """库 id → 该库每个定时订阅都已跑完一轮的时间点（最近一次跑完的任务的开始时间，取最早的那个订阅）。
@@ -1578,7 +1622,7 @@ class Engine:
             if lid in seen or lid not in self.libs:
                 return
             seen.add(lid)
-            for dep in self.libs[lid]["sources"] + self.libs[lid]["excludes"]:
+            for dep in self._links(self.libs[lid]):
                 visit(dep)
             order.append(self.libs[lid])
 
@@ -1601,8 +1645,33 @@ class Engine:
                 raise ValueError("来源库、排除库不能循环引用（比如 A 排除 B，B 又排除 A）")
             if lid not in seen:
                 seen.add(lid)
-                todo += self.libs[lid]["sources"] + self.libs[lid]["excludes"]
+                todo += self._links(self.libs[lid])
         return sources, excludes
+
+    @staticmethod
+    def _links(lib: dict) -> list[int]:
+        """库引用的其他库：来源库、排除库、版本排除库。"""
+        return list(lib["sources"]) + list(lib["excludes"]) + list(lib.get("edition_excludes") or ())
+
+    def _check_editions(self, lib_id: int | None, editions: list[int], sources: list[int] = ()) -> list[int]:
+        """版本排除库：要是外部整理库（「已整理」按整理目录判断），不能选自己、不能和来源库重叠、不能循环引用。"""
+        editions = sorted(set(editions))
+        for lid in editions:
+            if lid == lib_id:
+                raise ValueError("版本排除库不能选自己")
+            if not self._library(lid)["external_dir"]:
+                raise ValueError(f"版本排除库「{self.libs[lid]['name']}」不是外部整理库：按番号排除要等兄弟版本整理好，只能选外部整理库")
+        if set(editions) & set(sources):
+            raise ValueError("同一个库不能既是来源库又是版本排除库")
+        todo, seen = list(editions), set()
+        while lib_id is not None and todo:
+            lid = todo.pop()
+            if lid == lib_id:
+                raise ValueError("版本排除库不能循环引用（比如 A 按番号排除 B，B 又排除 A）")
+            if lid not in seen:
+                seen.add(lid)
+                todo += self._links(self.libs[lid])
+        return editions
 
     async def create_reclassify(self, library_id: int | None = None) -> int:
         name = f"重新归库：{self._library(library_id)['name']}" if library_id else "重新归库：全部规则库"
@@ -1962,30 +2031,34 @@ class Engine:
     @guarded
     async def create_library(self, name: str, dir: str, path_template: str = "", rule: dict | None = None,
                              external_dir: str = "", sources: list[int] = (), excludes: list[int] = (),
-                              versions: str = "", *, queue: bool = True) -> dict:
+                              versions: str = "", *, queue: bool = True, edition_excludes: list[int] = ()) -> dict:
         """新建输出库；带规则、来源库或排除库时自动排一个重新归库任务。"""
         name, dir, template, external_dir = self._check_library(name, dir, path_template, external_dir)
         sources, excludes = self._check_links(None, list(sources), list(excludes))
+        edition_excludes = self._check_editions(None, list(edition_excludes), sources)
         rule = normalize_rule(rule)
         lib_id = await self.db.create_library(name, dir, template, rule, external_dir, sources, excludes,
-                                              _check_versions(versions))
+                                              _check_versions(versions), edition_excludes)
         await self.reload_libraries()
         lib = self.libs[lib_id]
         log.info("新建输出库「%s」：%s%s%s%s", name, self.writer.library_root(lib),
                  f"，外部整理到 {self.writer.external_root(lib)}" if external_dir else "",
                  f"，规则 {describe_rule(rule)}" if rule else "", self.describe_links(lib))
-        reclassify = queue and (rule or sources or excludes)
+        reclassify = queue and (rule or sources or excludes or edition_excludes)
         return {"id": lib_id, "reclassify_job_id": await self.create_reclassify(lib_id) if reclassify else None}
 
     def describe_links(self, lib: dict) -> str:
-        names = {k: "、".join(self.libs[i]["name"] for i in lib[k] if i in self.libs) for k in ("sources", "excludes")}
+        names = {k: "、".join(self.libs[i]["name"] for i in lib.get(k) or () if i in self.libs)
+                 for k in ("sources", "excludes", "edition_excludes")}
         return (f"，来源 {names['sources']}" if names["sources"] else "") + (
-            f"，排除 {names['excludes']}" if names["excludes"] else "")
+            f"，排除 {names['excludes']}" if names["excludes"] else "") + (
+            f"，按番号排除 {names['edition_excludes']}" if names["edition_excludes"] else "")
 
     @guarded
     async def update_library(self, lib_id: int, name: str, dir: str, path_template: str = "",
                              rule: dict | None = None, external_dir: str = "", sources: list[int] = (),
-                              excludes: list[int] = (), versions: str = "", *, queue: bool = True) -> dict:
+                              excludes: list[int] = (), versions: str = "", *, queue: bool = True,
+                              edition_excludes: list[int] | None = None) -> dict:
         """修改输出库：目录或模板变了排重写任务搬文件，多画质版本改了也排重写（写上或清掉版本文件），
         规则变了排重新归库任务。
 
@@ -1994,10 +2067,13 @@ class Engine:
         old = self._library(lib_id)
         name, dir, template, external_dir = self._check_library(name, dir, path_template, external_dir, lib_id)
         sources, excludes = self._check_links(lib_id, list(sources), list(excludes))
+        editions = self._check_editions(lib_id, list(old.get("edition_excludes") or () if edition_excludes is None
+                                                      else edition_excludes), sources)
         rule = normalize_rule(rule)
         versions = _check_versions(versions)
         await self.db.update_library(lib_id, name=name, dir=dir, path_template=template, rule=rule,
-                                     external_dir=external_dir, sources=sources, excludes=excludes, versions=versions)
+                                     external_dir=external_dir, sources=sources, excludes=excludes, versions=versions,
+                                     edition_excludes=editions)
         await self.reload_libraries()
         jobs = {"rewrite_job_id": None, "reclassify_job_id": None, "locate_job_id": None}
         if not queue:
@@ -2006,7 +2082,8 @@ class Engine:
             jobs["rewrite_job_id"] = await self.create_rewrite(lib_id)
         if external_dir and external_dir != old["external_dir"]:
             jobs["locate_job_id"] = await self.strm.create_locate(lib_id)
-        if rule != old["rule"] or (sources, excludes) != (old["sources"], old["excludes"]):
+        if rule != old["rule"] or (sources, excludes, editions) != (old["sources"], old["excludes"],
+                                                                    old.get("edition_excludes") or []):
             jobs["reclassify_job_id"] = await self.create_reclassify(lib_id)
         return jobs
 
@@ -2017,9 +2094,9 @@ class Engine:
             raise ValueError("默认库不能删除，可以改名或改目录")
         if lib["subscriptions"]:
             raise ValueError("还有订阅在使用这个库，先删除或改掉这些订阅")
-        users = [o["name"] for o in self.libs.values() if lib_id in o["sources"] + o["excludes"]]
+        users = [o["name"] for o in self.libs.values() if lib_id in self._links(o)]
         if users:
-            raise ValueError(f"输出库「{'」「'.join(users)}」把它作为来源库或排除库，先改掉这些库")
+            raise ValueError(f"输出库「{'」「'.join(users)}」把它作为来源库或排除库（含版本排除库），先改掉这些库")
         for job in await self.db.list_jobs(limit=1000):
             if job["status"] in ("running", "paused") and job["params"].get("library_id") == lib_id:
                 await self.set_job_status(job["id"], "cancel")

@@ -95,7 +95,7 @@ class Scheduler:
                 return "library_pending", "外部整理库变更尚未完成"
         if key == "play_history" and not (self.e.store.current.play_history_days or self.e.store.current.play_history_max_entries):
             return "no_targets", "未设置播放记录保留限制"
-        if key == "settle" and not any(lib["sources"] or lib["excludes"] for lib in self.e.libs.values()):
+        if key == "settle" and not any(lib["sources"] or lib["excludes"] or lib.get("edition_excludes") for lib in self.e.libs.values()):
             if not await self.db.libraries_with_source_outputs():
                 return "no_targets", "没有需要归并的库"
         return None

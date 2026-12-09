@@ -1,12 +1,15 @@
 """后台只读预览、确认范围与持久化目标；文件变更使用已有输出/归档逻辑。"""
 
+import asyncio
 import copy
 import hashlib
 import json
+import os
 import secrets
 import time
 
 from .operation_plans import Planner, context, digest, library_body
+from .trash import TRASH_DIR
 
 
 class ScopeChanged(ValueError):
@@ -59,8 +62,9 @@ class Operations:
             return await calculate(self.e, request, job_id, save)
         baseline = context(self.e,request)
         planner = Planner(self.e,request)
-        counts = {"matched":0,"added":0,"removed":0,"rewritten":0,"archived":0,"kept":0,"unknown":0,"relocated":0,"skipped":0,"already_exists":0,"tasks":0}
-        samples = []
+        counts = {"matched":0,"added":0,"removed":0,"rewritten":0,"archived":0,"kept":0,"unknown":0,"relocated":0,"skipped":0,"already_exists":0,"tasks":0,
+                  "edition_groups":0,"edition_removed":0,"edition_dirs":0,"edition_inbox":0}
+        samples,edition_samples,edition_keys = [],[],set()
         fingerprint = hashlib.sha256(digest(baseline).encode())
         if save:
             await self.db._write("DELETE FROM operation_items WHERE preview_id=?",(job_id,))
@@ -89,10 +93,19 @@ class Operations:
                         counts[key] += 1
                         counts["unknown"] += int(effect["external"] and effect["had_file"])
                         counts["relocated"] += int(effect.get("relocate", False))
+                        if effect.get("edition"):
+                            counts["edition_removed"] += 1
+                            if effect["had_file"]:
+                                counts["edition_dirs" if effect["scraped"] else "edition_inbox"] += 1
+                            edition_keys.add(item.get("code_key") or item["slug"])
+                            if len(edition_samples)<50:
+                                edition_samples.append({"video_id":video_id,"slug":item["slug"],"title":item["title"],"library_id":effect["library_id"],
+                                                        "strm_path":item["before"][effect["library_id"]]["strm_path"],"scraped":effect["scraped"],"siblings":effect["siblings"]})
                 if len(samples)<30 and (item["effects"] or request["kind"]!="library"):
                     samples.append({"video_id":video_id,"slug":item["slug"],"title":item["title"],"reason":item["reason"],"effects":item["effects"]})
-                # 普通源地址/健康数据不参与范围比较。
-                if request["kind"]!="library" or item["effects"]:
+                # 普通源地址/健康数据不参与范围比较。只有按番号排除的那些也不比：mdcng 一直在整理，预览后新整理好的兄弟版本
+                # 会多出几部，交给之后的归并；预览里的每一部执行时逐部复核（兄弟还在、归属没变）。
+                if (request["kind"]!="library" or item["effects"]) and not item.get("edition_only"):
                     fingerprint.update(digest([video_id,item]).encode())
                 if request["kind"]!="library" or item["effects"]:
                     rows.append((job_id,video_id,json.dumps(item,ensure_ascii=False)))
@@ -111,7 +124,18 @@ class Operations:
         if request["kind"]=="selection" and request["payload"].get("ids") is not None:
             counts["requested"] = len(set(request["payload"]["ids"]))
         if request["kind"]=="library":
-            result["configuration"] = {"before":{k:planner.old[k] for k in planner.desired} if planner.old else None,"after":planner.desired}
+            counts["edition_groups"] = len(edition_keys)
+            result["configuration"] = {"before":{k:planner.old.get(k,[]) for k in planner.desired} if planner.old else None,"after":planner.desired}
+            if counts["edition_removed"]:
+                result["edition_samples"] = edition_samples
+                trash = "、".join(f"{root / TRASH_DIR}" for lid in sorted(planner.editions) if (root := self.e.writer.external_root(planner.libs[lid])))
+                days = self.e.store.current.trash_days
+                result["warnings"].append(
+                    f"按番号排除：{counts['edition_groups']} 组番号、{counts['edition_removed']} 部移出，因为同番号的其他版本已在版本排除库里整理好。"
+                    f"已整理的独占目录（{counts['edition_dirs']} 个）整个移进回收区 {trash or '（整理目录下的 '+TRASH_DIR+'）'}，"
+                    + (f"按移入日期分目录、保留原相对路径，保留 {days} 天，到期前可以手动搬回；" if days > 0 else "回收区保留天数是 0，会直接删除；")
+                    + f"目录里还有别的影片文件时只删本片的 strm；还在收件目录的 {counts['edition_inbox']} 部只删 strm。影片记录、源和播放记录都保留。")
+                result["warnings"].append("执行时逐部核对兄弟版本的 strm 还在磁盘上，不在的跳过；预览之后才整理好的兄弟版本，由之后的归并自动移出。")
             if planner.locate:
                 result["warnings"].append("外部整理目录变化只同步记录位置；不会搬动或覆盖外部 NFO、图片。")
         return fingerprint.hexdigest(),result,baseline
@@ -119,7 +143,7 @@ class Operations:
     async def save_library(self,job,request,planner,state):
         body = request["payload"]["values"]
         keys = tuple(body)
-        values = [json.dumps(body[k],ensure_ascii=False) if k in ("rule","sources","excludes") else body[k] for k in keys]
+        values = [json.dumps(body[k],ensure_ascii=False) if k in ("rule","sources","excludes","edition_excludes") else body[k] for k in keys]
         # 库配置和执行断点一起提交，中断后不会把已保存配置误当成未确认的新变更。
         async with self.db._tx() as conn:
             lib_id = request["payload"].get("library_id")
@@ -239,7 +263,13 @@ class Operations:
                     expected = json.loads(row["data"])
                     raw = await self.db._all("SELECT * FROM videos WHERE id=?",(row["video_id"],),bulk=True)
                     actual = await planner.enrich(raw)
-                    if not actual or actual[0][1]["input"]!=expected["input"]:
+                    edition = await self._edition_check(expected,actual)
+                    if edition=="skip":
+                        state.update(cursor=row["video_id"],edition_skipped=int(state.get("edition_skipped",0))+1)
+                        await self.db.update_job(job["id"],state=state)
+                        cursor = row["video_id"]
+                        continue
+                    if edition!="apply" and (not actual or actual[0][1]["input"]!=expected["input"]):
                         raise ScopeChanged(f"影片 {expected['slug']} 的影响条件已改变；已完成部分保留，请重新预览剩余范围")
                     if not memberships_match(expected,actual[0][1],locate=planner.locate):
                         raise ScopeChanged(f"影片 {expected['slug']} 的归属已改变；未处理该影片，请重新预览剩余范围")
@@ -265,6 +295,27 @@ class Operations:
                 await conn.execute("UPDATE jobs SET state=? WHERE id=?",(json.dumps(state,ensure_ascii=False),job["id"]))
             await self.e.reload_libraries()
             return {"processed":int(state.get("processed",0))}
+
+    async def _edition_check(self,expected,actual):
+        """只有按番号排除的那部，执行时按现状复核，不因为别的小变化（标题、其他库的路径）中断整个任务：
+        现在仍然只是按番号移出同样的库、磁盘上兄弟版本的整理文件也在，返回 apply；
+        兄弟版本没了（被移走、删掉）、本片归属变了、或兄弟的文件不在磁盘上，返回 skip（这部不动，之后按正常归并处理）。
+        其他影片返回 None，走原来的严格复核。"""
+        if not expected.get("edition_only"):
+            return None
+        if not actual:
+            return "skip"
+        now = actual[0][1]
+        wanted = {(e["library_id"],e["action"]) for e in expected["effects"]}
+        if not now.get("edition_only") or {(e["library_id"],e["action"]) for e in now["effects"]}!=wanted:
+            return "skip"
+        if not memberships_match(expected,now,locate=True):
+            return "skip"
+        for effect in now["effects"]:
+            paths = [s["strm_path"] for s in effect.get("siblings",[])]
+            if not any([await asyncio.to_thread(os.path.isfile,p) for p in paths]):
+                return "skip"
+        return "apply"
 
     async def check_retirement_item(self,preview_id,video_id):
         preview = await self.db.get_job(preview_id)

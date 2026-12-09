@@ -677,6 +677,7 @@ class LibraryBody(BaseModel):
     external_dir: str = ""
     sources: list[int] = []
     excludes: list[int] = []
+    edition_excludes: list[int] = []  # 版本排除库：同番号的其他版本已在这些库里整理好时，本库不收
     versions: str = ""  # 多画质版本文件：空 = 不写，emby / suffix 是命名方式
 
 
@@ -684,7 +685,7 @@ async def library_confirmation(c,body,lib_id=None):
     from .operation_plans import digest,library_body
     values = library_body(c.engine,{"library_id":lib_id,"values":body.model_dump(exclude={"preview_id","preview_token"})},validate=not bool(body.preview_id))
     old = c.engine._library(lib_id) if lib_id else None
-    needs = bool(old and old.get("operation_pending")) or (any(values[k]!=old[k] for k in values if k!="name") if old else bool(values["rule"] or values["sources"] or values["excludes"]))
+    needs = bool(old and old.get("operation_pending")) or (any(values[k]!=old.get(k,[]) for k in values if k!="name") if old else bool(values["rule"] or values["sources"] or values["excludes"] or values["edition_excludes"]))
     if body.preview_id:
         preview = await c.db.get_job(body.preview_id)
         operation = preview["params"].get("operation") if preview else None
@@ -720,7 +721,7 @@ async def create_library(body: LibraryBody, request: Request):
                 return confirmed
             return await c.engine.create_library(body.name, body.dir, body.path_template, body.rule,
                                                          body.external_dir, body.sources, body.excludes,
-                                                         body.versions)
+                                                         body.versions, edition_excludes=body.edition_excludes)
     except ValueError as err:
         raise HTTPException(400, str(err)) from None
     except sqlite3.IntegrityError:
@@ -737,7 +738,7 @@ async def update_library(lib_id: int, body: LibraryBody, request: Request):
                 return confirmed
             return await c.engine.update_library(lib_id, body.name, body.dir, body.path_template, body.rule,
                                                          body.external_dir, body.sources, body.excludes,
-                                                         body.versions)
+                                                         body.versions, edition_excludes=body.edition_excludes)
     except ValueError as err:
         raise HTTPException(400, str(err)) from None
     except sqlite3.IntegrityError:

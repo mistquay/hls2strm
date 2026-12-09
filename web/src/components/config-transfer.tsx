@@ -18,7 +18,7 @@ interface Preview {
   preview_token: string;
   libraries: { key: string; id: number; name: string; existing_name: string | null;
     root: string; external_root: string; action: ImportAction; changes: Change[];
-    source_names: string[]; exclude_names: string[]; preserved_source_names: string[] }[];
+    source_names: string[]; exclude_names: string[]; edition_exclude_names?: string[]; preserved_source_names: string[] }[];
   subscriptions: { name: string; site: string; source: string; library_name: string; interval: number;
     cron: string | null; timezone: string; scheduled_at: number | null;
     id: number | null; existing_name: string | null; changes: Change[];
@@ -29,7 +29,7 @@ interface Preview {
 const actionLabel = { create: "新建", reuse: "复用", update: "更新" };
 const fieldLabel: Record<string, string> = {
   name: "名称", dir: "收件目录", external_dir: "整理目录", path_template: "路径模板",
-  versions: "多画质版本", rule: "规则", sources: "来源库", excludes: "排除库",
+  versions: "多画质版本", rule: "规则", sources: "来源库", excludes: "排除库", edition_excludes: "按番号排除",
   site: "站点", source: "列表地址", sort: "排序", library_id: "输出库", detail: "抓详情",
   interval: "旧周期（分钟）", cron: "Cron", timezone: "时区",
   stop_after_known: "连续已知阈值", max_pages: "单次最多页数",
@@ -155,6 +155,7 @@ export function ConfigTransfer() {
               {lib.external_root && <p className="break-all text-xs text-muted">外部整理：{lib.external_root}</p>}
               {!!lib.source_names.length && <p className="text-xs text-muted">来源库：{lib.source_names.join("、")}</p>}
               {!!lib.exclude_names.length && <p className="text-xs text-muted">排除：{lib.exclude_names.join("、")}</p>}
+              {!!lib.edition_exclude_names?.length && <p className="text-xs text-muted">按番号排除：{lib.edition_exclude_names.join("、")}</p>}
               {!!lib.preserved_source_names.length && <p className="text-xs text-muted">保留既有来源库：{lib.preserved_source_names.join("、")}</p>}
               <Changes changes={lib.changes} />
             </div>)}

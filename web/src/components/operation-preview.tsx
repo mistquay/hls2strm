@@ -10,14 +10,15 @@ import { Button } from "./ui/button";
 import { Mono, Notice } from "./ui/data";
 
 export interface OperationRequest { kind:"library"|"retirement"|"selection"|"dedupe"; payload:Record<string,unknown> }
-interface Preview { attention?:DedupeGroup[]; counts:Record<string,number>; samples:{video_id:number;slug:string;title:string;reason:string;effects:{library_id:number;action:string}[]}[]; warnings:string[]; library_names:Record<string,string>; configuration?:{before:Record<string,unknown>|null;after:Record<string,unknown>} }
+interface EditionSample { video_id:number; slug:string; title:string; library_id:number; strm_path:string; scraped:boolean; siblings:{video_id:number;slug:string;library_id:number;strm_path:string}[] }
+interface Preview { edition_samples?:EditionSample[]; attention?:DedupeGroup[]; counts:Record<string,number>; samples:{video_id:number;slug:string;title:string;reason:string;effects:{library_id:number;action:string}[]}[]; warnings:string[]; library_names:Record<string,string>; configuration?:{before:Record<string,unknown>|null;after:Record<string,unknown>} }
 interface Receipt { job:Job; preview:Preview|null; preview_token:string|null }
-const COUNTS:Record<string,string> = {groups:"重复 / 更正组",selected_groups:"将执行组数",merged_videos:"并入影片",strm_files:"删除 STRM（含画质附件）",retire_dirs:"回收整理目录",missing_outputs:"未找到输出",library_changes:"预计换库组",conflict_groups:"疑似冲突组",edition_corrections:"版本标记更正",matched:"匹配影片",requested:"显式选择",added:"新加入归属",removed:"移出",rewritten:"重写输出",archived:"预计归档输出",kept:"保持现状",unknown:"实际位置待核实",relocated:"候选搬运（执行时核对）",skipped:"不适用",already_exists:"已在输出库",tasks:"预计处理子任务"};
+const COUNTS:Record<string,string> = {groups:"重复 / 更正组",selected_groups:"将执行组数",merged_videos:"并入影片",strm_files:"删除 STRM（含画质附件）",retire_dirs:"回收整理目录",missing_outputs:"未找到输出",library_changes:"预计换库组",conflict_groups:"疑似冲突组",edition_corrections:"版本标记更正",matched:"匹配影片",requested:"显式选择",added:"新加入归属",removed:"移出",rewritten:"重写输出",archived:"预计归档输出",kept:"保持现状",unknown:"实际位置待核实",relocated:"候选搬运（执行时核对）",skipped:"不适用",already_exists:"已在输出库",tasks:"预计处理子任务",edition_groups:"按番号排除：番号组",edition_removed:"按番号排除：移出",edition_dirs:"整理目录进回收区",edition_inbox:"收件目录只删 strm"};
 const EFFECTS:Record<string,string> = {add:"加入",remove:"移出",rewrite:"重写",archive:"归档"};
 
 function configValue(key:string,value:unknown,names:Record<string,string>):string {
   if(value==null || value==="" || Array.isArray(value) && !value.length) return "未设置";
-  if((key==="sources" || key==="excludes") && Array.isArray(value)) return value.map(id=>names[String(id)] ?? `库 #${id}`).join("、");
+  if((key==="sources" || key==="excludes" || key==="edition_excludes") && Array.isArray(value)) return value.map(id=>names[String(id)] ?? `库 #${id}`).join("、");
   if(key==="versions") return value==="emby" ? "Emby 风格" : "后缀风格";
   if(key==="rule" && typeof value==="object") {
     const rule = value as Record<string,unknown>;
@@ -76,10 +77,24 @@ export function OperationPreview({request,onApplied,disabled=false,confirmText="
     {!!appliedId && <p className="text-sm text-muted">已确认此预览，处理进度和结果请查看执行任务。</p>}
     {data?.preview && ready && <>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">{Object.entries(data.preview.counts).filter(([k,n])=>n>0 || k==="matched").map(([key,n])=><div key={key} className="rounded bg-panel-2 px-3 py-2 text-sm"><span className="text-muted">{COUNTS[key] ?? key}</span><b className="ml-2">{fmtNum(n)}</b></div>)}</div>
-      {data.preview.configuration && <div className="space-y-1 text-xs">{Object.keys(data.preview.configuration.after).filter(k=>configValue(k,data.preview!.configuration!.before?.[k],data.preview!.library_names)!==configValue(k,data.preview!.configuration!.after[k],data.preview!.library_names)).map(k=><p key={k}><b>{({name:"库名称",dir:"库目录",path_template:"路径模板",external_dir:"外部整理目录",versions:"多画质版本",rule:"归库规则",sources:"来源库",excludes:"排除库"} as Record<string,string>)[k] ?? k}</b>：<Mono>{configValue(k,data.preview!.configuration!.before?.[k],data.preview!.library_names)}</Mono> → <Mono>{configValue(k,data.preview!.configuration!.after[k],data.preview!.library_names)}</Mono></p>)}</div>}
+      {data.preview.configuration && <div className="space-y-1 text-xs">{Object.keys(data.preview.configuration.after).filter(k=>configValue(k,data.preview!.configuration!.before?.[k],data.preview!.library_names)!==configValue(k,data.preview!.configuration!.after[k],data.preview!.library_names)).map(k=><p key={k}><b>{({name:"库名称",dir:"库目录",path_template:"路径模板",external_dir:"外部整理目录",versions:"多画质版本",rule:"归库规则",sources:"来源库",excludes:"排除库",edition_excludes:"按番号排除"} as Record<string,string>)[k] ?? k}</b>：<Mono>{configValue(k,data.preview!.configuration!.before?.[k],data.preview!.library_names)}</Mono> → <Mono>{configValue(k,data.preview!.configuration!.after[k],data.preview!.library_names)}</Mono></p>)}</div>}
       {data.preview.warnings.map(w=><p key={w} className="text-xs text-muted">{w}</p>)}
       {request.kind==="dedupe" && <DedupePreview key={jobId} jobId={jobId} request={request} attention={data.preview.attention ?? []} names={data.preview.library_names} onChange={onRequestChange} disabled={!!appliedId} />}
+      {!!data.preview.edition_samples?.length && <EditionSamples samples={data.preview.edition_samples} total={data.preview.counts.edition_removed ?? 0} names={data.preview.library_names} />}
       {!!data.preview.samples.length && <div className="max-h-60 space-y-2 overflow-auto rounded bg-panel-2 p-2 text-xs">{data.preview.samples.map(sample=><div key={sample.video_id}><b>{sample.slug}</b> {sample.title}<p className="mt-1 text-muted">{sample.reason}{sample.effects.map(effect=>` · ${EFFECTS[effect.action]}「${data.preview!.library_names[effect.library_id] ?? effect.library_id}」`).join("")}</p></div>)}</div>}
     </>}
   </section>;
+}
+
+/** 按番号排除的样例：本库要移出的这部、去向（回收区 / 只删 strm），以及让它被排除的兄弟版本在哪。 */
+function EditionSamples({samples,total,names}:{samples:EditionSample[];total:number;names:Record<string,string>}) {
+  return <div className="space-y-1">
+    <p className="text-xs font-medium">按番号排除样例（{samples.length < total ? `前 ${samples.length} 部，共 ${fmtNum(total)} 部` : `共 ${samples.length} 部`}）</p>
+    <div className="max-h-72 space-y-2 overflow-auto rounded bg-panel-2 p-2 text-xs">{samples.map(sample=><div key={`${sample.video_id}-${sample.library_id}`}>
+      <b>{sample.slug}</b> {sample.title}
+      <p className="mt-1 text-muted">移出「{names[String(sample.library_id)] ?? sample.library_id}」：{sample.strm_path ? (sample.scraped ? "整理目录进回收区（共享目录只删 strm）" : "还在收件目录，只删 strm") : "还没写出文件，只删记录"}</p>
+      {sample.strm_path && <p className="break-all text-muted"><Mono>{sample.strm_path}</Mono></p>}
+      {sample.siblings.map(s=><p key={`${s.video_id}-${s.library_id}`} className="break-all text-muted">保留 <b>{s.slug}</b>「{names[String(s.library_id)] ?? s.library_id}」<Mono>{s.strm_path}</Mono></p>)}
+    </div>)}</div>
+  </div>;
 }

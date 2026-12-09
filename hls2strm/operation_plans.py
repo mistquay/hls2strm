@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 from dataclasses import fields
+from pathlib import Path
 
 from pydantic import TypeAdapter
 
@@ -11,8 +12,9 @@ from .queries import VideoQuery
 from .rules import match_rule, normalize_rule
 from .sites import SITES
 from .source_policy import eligible
+from .trash import inside
 
-LIB_FIELDS = ("name","dir","path_template","external_dir","versions","rule","sources","excludes")
+LIB_FIELDS = ("name","dir","path_template","external_dir","versions","rule","sources","excludes","edition_excludes")
 VIDEO_FIELDS = ("id","slug","code","title","status","uncensored","models","categories","tags","quality","detail_at","duration","release_date","maker","director","series")
 
 
@@ -33,12 +35,14 @@ def library_body(engine, payload, *, validate=True):
     if validate:
         name, directory, template, external = engine._check_library(raw["name"],raw["dir"],raw.get("path_template", ""),raw.get("external_dir", ""),lib_id)
         sources, excludes = engine._check_links(lib_id,list(raw.get("sources",[])),list(raw.get("excludes",[])))
+        editions = engine._check_editions(lib_id,list(raw.get("edition_excludes",[])),sources)
     else:
         name,directory = raw["name"].strip(),raw["dir"].strip().rstrip("/\\")
         template = raw.get("path_template","") if raw.get("path_template","").strip() else ""
         external = raw.get("external_dir","").strip().rstrip("/\\")
         sources,excludes = sorted(set(raw.get("sources",[]))),sorted(set(raw.get("excludes",[])))
-    return {"name":name,"dir":directory,"path_template":template,"external_dir":external,"versions":_check_versions(raw.get("versions","")),"rule":normalize_rule(raw.get("rule")),"sources":sources,"excludes":excludes}
+        editions = sorted(set(raw.get("edition_excludes",[])))
+    return {"name":name,"dir":directory,"path_template":template,"external_dir":external,"versions":_check_versions(raw.get("versions","")),"rule":normalize_rule(raw.get("rule")),"sources":sources,"excludes":excludes,"edition_excludes":editions}
 
 
 def selection_query(payload):
@@ -56,7 +60,7 @@ def selection_query(payload):
 
 
 def context(engine, request):
-    libs = [{"id":lib["id"],**{k:lib[k] for k in LIB_FIELDS}} for lib in sorted(engine.libs.values(),key=lambda x:x["id"])]
+    libs = [{"id":lib["id"],**{k:lib.get(k,[]) for k in LIB_FIELDS}} for lib in sorted(engine.libs.values(),key=lambda x:x["id"])]
     settings = engine.store.current
     common = {"libraries":libs,"output_dir":str(engine.store.output_dir),"archive_dir":str(engine.store.archive_dir),"path_template":settings.path_template,"play_mode":settings.play_mode,"write_nfo":settings.write_nfo,"public_base_url":engine.store.public_base_url,"play_token":settings.play_token}
     if request["kind"] in ("retirement","selection"):
@@ -66,7 +70,13 @@ def context(engine, request):
         common["trash_days"] = settings.trash_days
     if request["kind"] == "library":
         common["relocate_scraped"] = settings.relocate_scraped
+        common["trash_days"] = settings.trash_days
     return common
+
+
+def links(lib):
+    """库引用的其他库：来源库、排除库、版本排除库。"""
+    return list(lib["sources"]) + list(lib["excludes"]) + list(lib.get("edition_excludes") or ())
 
 
 def dependency_order(libs):
@@ -75,7 +85,7 @@ def dependency_order(libs):
         if lib_id in seen:
             return
         seen.add(lib_id)
-        for dep in libs[lib_id]["sources"] + libs[lib_id]["excludes"]:
+        for dep in links(libs[lib_id]):
             visit(dep)
         out.append(lib_id)
     for lib_id in libs:
@@ -86,7 +96,7 @@ def dependency_order(libs):
 def affected_libraries(libs, root):
     affected = {root}
     while True:
-        extra = {i for i,l in libs.items() if set(l["sources"]+l["excludes"]) & affected}
+        extra = {i for i,l in libs.items() if set(links(l)) & affected}
         if extra <= affected:
             return affected
         affected.update(extra)
@@ -109,6 +119,9 @@ class Planner:
             self.order = dependency_order(self.libs)
             self.rewrite = bool(self.old and (self.old.get("operation_pending") or any(self.old[k]!=self.desired[k] for k in ("dir","path_template","versions"))))
             self.locate = bool(self.old and self.desired["external_dir"] and self.old["external_dir"]!=self.desired["external_dir"])
+            # 按番号排除：受影响的库里配了版本排除库的，兄弟版本按批从数据库查（只看记录，执行时再核对磁盘）
+            self.editions = {lid:specs for lid in self.affected if (specs := engine.edition_specs(self.libs[lid],self.libs))}
+            self.siblings = {}
         elif self.kind == "retirement":
             if self.payload["site"] not in SITES:
                 raise ValueError("未知站点")
@@ -160,6 +173,8 @@ class Planner:
         ids = [r["id"] for r in rows]
         outputs = await self.db.outputs_for(ids)
         sources = await self.db.sources_for(ids) if self.kind != "library" else {}
+        if self.kind == "library":
+            self.siblings = {lid:await self.db.edition_siblings(ids,specs) for lid,specs in self.editions.items()}
         lines = await self.db.lines_for([s["id"] for group in sources.values() for s in group]) if self.kind == "retirement" or self.payload.get("action")=="remove_source" else {}
         out = []
         for row in rows:
@@ -208,8 +223,9 @@ class Planner:
             return item
         after = copy.deepcopy(outputs)
         root = self.libs[self.root]
+        hits = {lid:found for lid in self.editions if (found := self.siblings.get(lid,{}).get(v["id"]))}
         if root["rule"]:
-            should = v["status"]=="active" and match_rule(root["rule"],v) and not (set(after)&set(root["excludes"]))
+            should = v["status"]=="active" and match_rule(root["rule"],v) and not (set(after)&set(root["excludes"])) and self.root not in hits
             current = after.get(self.root)
             if should and current is None:
                 after[self.root] = {"via":"rule","strm_path":"" if root["excludes"] else "planned"}
@@ -221,11 +237,14 @@ class Planner:
             if lid not in self.affected:
                 continue
             lib,current = self.libs[lid],after.get(lid)
-            blocked = bool(set(after)&set(lib["excludes"]))
+            blocked = bool(set(after)&set(lib["excludes"])) or lid in hits
             from_source = any(i in after and after[i]["strm_path"] for i in lib["sources"])
             if current and (blocked or current["via"]=="source" and not from_source):
                 del after[lid]
                 item["reason"] = "命中排除库，或已不在有效来源库中"
+                if lid in hits:
+                    first = hits[lid][0]
+                    item["reason"] = f"按番号排除：同番号的 {first['slug']} 已在「{self.libs[first['library_id']]['name']}」整理好"
             if lid not in after and from_source and not blocked and v["status"]=="active":
                 after[lid] = {"via":"source","strm_path":"" if lib["excludes"] else "planned"}
                 item["reason"] = "从来源库归入" + ("，等待排除库确认" if lib["excludes"] else "")
@@ -239,6 +258,19 @@ class Planner:
         for effect in item["effects"]:
             if effect["action"]=="remove" and effect["external"] and effect["had_file"] and self.e.store.current.relocate_scraped and adds & set(self.libs[effect["library_id"]]["excludes"]):
                 effect["relocate"] = True
-        item["input"] = digest({"video":video_input(v),"other_outputs":{i:o for i,o in outputs.items() if i not in self.affected}})
+        for effect in item["effects"]:
+            lid = effect["library_id"]
+            if effect["action"]=="remove" and lid in hits:
+                root_dir = self.e.writer.external_root(self.libs[lid])
+                path = outputs[lid]["strm_path"]
+                effect.update(edition=True,siblings=[{k:s[k] for k in ("video_id","slug","library_id","strm_path")} for s in hits[lid]],
+                              scraped=bool(path and root_dir and inside(Path(path),root_dir)))
+        item["edition_only"] = bool(item["effects"]) and all(e.get("edition") for e in item["effects"])
+        if any(e.get("edition") for e in item["effects"]):
+            item["code_key"] = v.get("code_key","")
+        values = {"video":video_input(v),"other_outputs":{i:o for i,o in outputs.items() if i not in self.affected}}
+        if hits:  # 兄弟版本的归属进复核：预览后兄弟被移走、删掉，执行时这部就不再移出
+            values["edition"] = {str(lid):[[s["video_id"],s["library_id"]] for s in found] for lid,found in sorted(hits.items())}
+        item["input"] = digest(values)
         item["before"] = {i:outputs[i] for i in self.affected if i in outputs}
         return item

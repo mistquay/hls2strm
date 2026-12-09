@@ -29,6 +29,7 @@ class LibraryConfig(TransferModel):
     rule: dict | None = None
     sources: list[str] = Field(default_factory=list)
     excludes: list[str] = Field(default_factory=list)
+    edition_excludes: list[str] = Field(default_factory=list)  # 版本排除库：同番号的其他版本已在那里整理好时本库不收
 
     @field_validator("rule")
     @classmethod
@@ -73,7 +74,9 @@ class ImportRequest(TransferModel):
     preview_token: str = ""
 
 
-LIB_FIELDS = ("name", "dir", "external_dir", "path_template", "versions", "rule", "sources", "excludes")
+LIB_FIELDS = ("name", "dir", "external_dir", "path_template", "versions", "rule", "sources", "excludes",
+              "edition_excludes")
+LINK_FIELDS = ("sources", "excludes", "edition_excludes")
 SUB_FIELDS = ("name", "site", "source", "sort", "library_id", "detail", "interval", "cron", "timezone",
               "stop_after_known", "max_pages")
 
@@ -87,6 +90,7 @@ async def export_config(db) -> dict:
             **{k: lib[k] for k in LIB_FIELDS},
             "sources": [keys[i] for i in lib["sources"]],
             "excludes": [keys[i] for i in lib["excludes"]],
+            "edition_excludes": [keys[i] for i in lib["edition_excludes"]],
         }) for lib in libraries],
         subscriptions=[SubscriptionConfig(
             **{k: sub[k] for k in SUB_FIELDS if k != "library_id"},
@@ -157,7 +161,8 @@ async def preview_config(engine, request: ImportRequest) -> dict:
         name, directory, template, external = view._check_library(
             lib.name, lib.dir, lib.path_template, lib.external_dir, lid)
         fields = dict(name=name, dir=directory, path_template=template, external_dir=external,
-                      versions=lib.versions, rule=lib.rule, sources=refs(lib.sources), excludes=refs(lib.excludes))
+                      versions=lib.versions, rule=lib.rule, sources=refs(lib.sources), excludes=refs(lib.excludes),
+                      edition_excludes=refs(lib.edition_excludes))
         preserved_sources = []
         if existing:
             # 同一物理目录的相对/绝对写法不应制造更新，继承模板也按实际表达式比较。
@@ -182,12 +187,14 @@ async def preview_config(engine, request: ImportRequest) -> dict:
     # 所有库均已放入副本，允许前向引用，同时检查完整依赖图。
     for lib in plans:
         view._check_links(lib["id"], lib["sources"], lib["excludes"])
+        view._check_editions(lib["id"], lib["edition_excludes"], lib["sources"])
         lib["source_names"] = [view.libs[i]["name"] for i in lib["sources"]]
         lib["exclude_names"] = [view.libs[i]["name"] for i in lib["excludes"]]
+        lib["edition_exclude_names"] = [view.libs[i]["name"] for i in lib["edition_excludes"]]
         lib["preserved_source_names"] = [view.libs[i]["name"] for i in lib["preserved_sources"]]
         # 关系差异用库名称展示，实际写入仍按 ID 重映射。
         for change in lib["changes"]:
-            if change["field"] in {"sources", "excludes"}:
+            if change["field"] in LINK_FIELDS:
                 change["before"] = [next(l["name"] for l in current if l["id"] == i) for i in change["before"]]
                 change["after"] = [view.libs[i]["name"] for i in change["after"]]
 
@@ -265,6 +272,9 @@ async def preview_config(engine, request: ImportRequest) -> dict:
         warnings.append("已开启多画质版本，会产生额外 STRM；MDCNG 不应监控这些版本文件。")
     if any(lib["preserved_sources"] for lib in plans):
         warnings.append("导入保留现有来源库关系，避免后台归并清空由来源库归入的历史输出；要移除来源请在库页面单独处理。")
+    if any(lib["action"] != "reuse" and lib["edition_excludes"] for lib in plans):
+        warnings.append("配置了按番号排除的库：确认后由后台归并生效，同番号的其他版本已整理好的影片会移出（整理目录进回收区）。"
+                        "想先看影响范围，请改在输出库页面保存并预览。")
     if any(lib["action"] == "update" for lib in plans):
         warnings.append("库更新保留 ID 和历史输出路径；规则及排除关系确认后生效，后台归并可能移除命中排除库的 STRM。")
         warnings.append("导入不搬迁历史文件或 MDCNG 刮削记录；外部整理库的 NFO/图片不会跨库迁移，请先停 MDCNG 并核对分类初始化顺序。")
@@ -292,7 +302,7 @@ async def apply_config(engine, request: ImportRequest) -> dict:
                 continue
             fields = {k: lib[k] for k in LIB_FIELDS}
             fields.update(rule=json.dumps(fields["rule"], ensure_ascii=False) if fields["rule"] else "",
-                          sources="[]", excludes="[]", created_at=now())
+                          sources="[]", excludes="[]", edition_excludes="[]", created_at=now())
             cursor = await conn.execute(
                 f"INSERT INTO libraries({','.join(fields)}) VALUES({','.join('?' for _ in fields)})",
                 tuple(fields.values()))
@@ -304,7 +314,8 @@ async def apply_config(engine, request: ImportRequest) -> dict:
             fields = {k: lib[k] for k in LIB_FIELDS}
             fields.update(rule=json.dumps(fields["rule"], ensure_ascii=False) if fields["rule"] else "",
                           sources=json.dumps([ids.get(i, i) for i in lib["sources"]]),
-                          excludes=json.dumps([ids.get(i, i) for i in lib["excludes"]]))
+                          excludes=json.dumps([ids.get(i, i) for i in lib["excludes"]]),
+                          edition_excludes=json.dumps([ids.get(i, i) for i in lib["edition_excludes"]]))
             await conn.execute(f"UPDATE libraries SET {','.join(k + '=?' for k in fields)} WHERE id=?",
                                (*fields.values(), ids[lib["id"]]))
             updated += int(lib["action"] == "update")

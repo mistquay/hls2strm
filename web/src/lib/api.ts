@@ -486,6 +486,8 @@ export interface Library {
   versions: "" | "emby" | "suffix";
   sources: number[];
   excludes: number[];
+  /** 版本排除库：同番号的其他版本已在这些库里写出并整理好时，本库不收（已收的移出） */
+  edition_excludes: number[];
   videos: number;
   pending: number;
   /** 等待归入卡在哪个订阅：since 是它最近一轮跑完的开始时间，0 是首轮全量还没完成 */

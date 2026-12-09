@@ -46,6 +46,8 @@ function LibrariesPanel() {
   const { data: subs = [] } = useSubscriptions();
   const { data: status } = useStatus();
   const [editing, setEditing] = useState<Library | "new" | null>(null);
+  const [recheck, setRecheck] = useState(false);
+  const edit = (l: Library | "new", again = false) => { setRecheck(again); setEditing(l); };
   const names = (ids: number[]) => ids.map(id => libs.find(l => l.id === id)?.name ?? `#${id}`).join("、");
 
   return (
@@ -112,7 +114,13 @@ function LibrariesPanel() {
                 {l.rule_text && <div>规则：{l.rule_text}</div>}
                 {l.sources.length > 0 && <div>来源：{names(l.sources)}</div>}
                 {l.excludes.length > 0 && <div>排除：{names(l.excludes)}</div>}
-                {!l.rule_text && !l.sources.length && !l.excludes.length && <span className="text-muted">-</span>}
+                {l.edition_excludes?.length > 0 && (
+                  <div>
+                    按番号排除：{names(l.edition_excludes)}{" "}
+                    <button type="button" className="text-xs text-accent underline" onClick={() => edit(l, true)}>预览影响</button>
+                  </div>
+                )}
+                {!l.rule_text && !l.sources.length && !l.excludes.length && !l.edition_excludes?.length && <span className="text-muted">-</span>}
                 {l.pending > 0 && (
                   <button type="button" title="在影片库里看这些片" onClick={() => navigate("videos", { library: String(l.id), filter: "pending" })}>
                     <Chip tone="warn" className="hover:underline">等待归入 {fmtNum(l.pending)} →</Chip>
@@ -144,15 +152,16 @@ function LibrariesPanel() {
         </tbody>
       </Table>
       <div className="py-3">
-        <Help summary="输出库、外部整理库、来源库和排除库怎么用">
+        <Help summary="输出库、外部整理库、来源库、排除库和按番号排除怎么用">
           <p>库目录不能互相嵌套。改目录或模板会自动排一个重写任务，把已有文件搬到新位置；改规则会自动排一个重新归库任务，不再符合规则的影片会从库里移除（只移除规则加入的，任务和订阅加入的保留）。组内多个值满足任一即可；分类、标签按站点上的名称或 slug 匹配。</p>
           <p>外部整理库：strm 只在影片第一次入库时写进库目录（不写 nfo、封面），之后由外部工具移走、改名、刮削，常规重写不会在库目录重复生成；如果文件真正丢失，订阅再次遇到影片或「核对并补回」会按「外部整理库补回丢失的 strm」设置处理（默认开启，外部目录不存在或为空时不补）。删除磁盘文件不会删除数据库记录。开启「换库时搬运已整理的目录」后，换到排除库时可连同刮削文件搬运，冲突或挂载异常会保留原文件并报错。默认每 10 分钟自动同步位置，启动后也同步一次；可在「定时任务」调整间隔、改为 cron 或停用，需要立即更新时点「同步位置」。同步按 strm 内容在库目录和外部整理目录里找回每部影片的文件；开启多画质版本的库会在新位置补齐版本文件。重写输出会先同步位置，再原地改 strm 内容；删除库时只删 strm。清空外部整理目录就改回由本服务管理。</p>
           <p>影片移出外部整理库（被排除库分走、不再符合规则、手动移出）时，删掉 strm，它独占的整理目录（外部工具生成的 nfo、图片）整个移进整理目录下的 <Mono>{TRASH_DIR}</Mono>，放满设置里的保留天数后自动删除。以前留下的只剩 nfo、图片的目录，用「清理残留目录」处理，可在「定时任务」调整自动清理计划。目录里还有别的影片文件（多部片放一个目录）时不动。</p>
           <p>来源库、排除库：比如「其他」的来源选「全部」、排除「中文字幕」「无码」，就得到剩下的影片，每部只在一个库里，外部工具不会重复刮削。有排除库的库收到新片后先不写文件，等排除库的定时订阅都跑完一轮、确认它不属于排除库再写（最多晚一个订阅周期）。排除库的订阅请按「最近更新」排序。</p>
+          <p>按番号排除：排除库只认同一部影片；同一个番号的普通版和 -U 破解版、中字版是不同的影片，要用「按番号排除」。比如 asia 选「中文字幕」「无码破解与流出」，那两个库里同番号的版本被外部工具整理好以后，asia 的普通版就不再收、已收的移出：独占的整理目录进回收区（可恢复），共享目录只删 strm，影片记录、源、播放记录都保留（-U 版借用普通版的源照常可用）。那边还在收件目录、没整理的不动。保存或点「预览影响」先看会移出多少组、多少目录，确认后后台执行，中断可以接着跑；之后新整理好的由归并自动移出。那边的版本被删掉、移出或下架后，这里的普通版按来源库归并重新写回收件目录，等外部工具再整理。详见 docs/edition-excludes.md。</p>
         </Help>
       </div>
       <Dialog open={!!editing} onOpenChange={o => !o && setEditing(null)}>
-        {editing && <LibraryForm lib={editing === "new" ? null : editing} libs={libs} onDone={() => setEditing(null)} />}
+        {editing && <LibraryForm lib={editing === "new" ? null : editing} libs={libs} recheck={recheck} onDone={() => setEditing(null)} />}
       </Dialog>
     </Panel>
   );
@@ -166,7 +175,7 @@ const RULE_FIELDS: { key: "categories" | "tags" | "models" | "quality" | "keywor
   { key: "keywords", label: "关键词（番号或标题，逗号分隔）", placeholder: "SONE-, IPZZ-" },
 ];
 
-function LibraryForm({ lib, libs, onDone }: { lib: Library | null; libs: Library[]; onDone: () => void }) {
+function LibraryForm({ lib, libs, recheck = false, onDone }: { lib: Library | null; libs: Library[]; recheck?: boolean; onDone: () => void }) {
   const run = useRun();
   const join = (v: string[] | undefined) => (v ?? []).join(", ");
   const [f, setF] = useState({
@@ -177,7 +186,10 @@ function LibraryForm({ lib, libs, onDone }: { lib: Library | null; libs: Library
     versions: lib?.versions ?? "",
     sources: lib?.sources ?? [],
     excludes: lib?.excludes ?? [],
+    edition_excludes: lib?.edition_excludes ?? [],
   });
+  // 配置没变也能手动预览：按番号排除是持续生效的，兄弟版本陆续整理好以后，可以先看看下一批会移出哪些
+  const [again, setAgain] = useState(recheck);
   const [useRule, setUseRule] = useState(!!lib?.rule);
   const [rule, setRule] = useState({
     categories: join(lib?.rule?.categories),
@@ -195,14 +207,15 @@ function LibraryForm({ lib, libs, onDone }: { lib: Library | null; libs: Library
     staleTime: 60_000,
   });
   const others = libs.filter(x => x.id !== lib?.id);
-  const toggle = (key: "sources" | "excludes", id: number) =>
+  const toggle = (key: "sources" | "excludes" | "edition_excludes", id: number) =>
     setF(p => ({ ...p, [key]: p[key].includes(id) ? p[key].filter(x => x !== id) : [...p[key], id] }));
 
   const ruleKeys = ["categories","tags","models","quality","keywords"] as const;
   const normalizedRule = useRule ? {...Object.fromEntries(ruleKeys.map(k=>[k,rule[k].replace(/，/g,",").split(",").map(v=>v.trim()).filter(Boolean)])),edition:rule.edition,match:rule.match} : null;
   const body = {...f,rule:normalizedRule};
   const originalRule = lib?.rule ? {...Object.fromEntries(ruleKeys.map(k=>[k,lib.rule![k] ?? []])),edition:lib.rule.edition ?? "",match:lib.rule.match} : null;
-  const needsPreview = lib ? !!lib.operation_pending || Object.keys(f).filter(k=>k!=="name").some(k=>JSON.stringify(f[k as keyof typeof f])!==JSON.stringify(lib[k as keyof Library])) || JSON.stringify(normalizedRule)!==JSON.stringify(originalRule) : !!(useRule || f.sources.length || f.excludes.length);
+  const changed = lib ? !!lib.operation_pending || Object.keys(f).filter(k=>k!=="name").some(k=>JSON.stringify(f[k as keyof typeof f])!==JSON.stringify(lib[k as keyof Library])) || JSON.stringify(normalizedRule)!==JSON.stringify(originalRule) : !!(useRule || f.sources.length || f.excludes.length || f.edition_excludes.length);
+  const needsPreview = changed || again;
   const save = async () => {
     const r = await run(
       () =>
@@ -231,6 +244,7 @@ function LibraryForm({ lib, libs, onDone }: { lib: Library | null; libs: Library
       footer={
         <>
           <Button onClick={onDone}>取消</Button>
+          {!needsPreview && !!lib?.edition_excludes?.length && <Button onClick={() => setAgain(true)}>预览按番号排除</Button>}
           {!needsPreview && <Button variant="primary" onClick={save} disabled={!f.name.trim() || !f.dir.trim() || run.busy}>
             {lib ? "保存" : "新建"}
           </Button>}
@@ -281,6 +295,20 @@ function LibraryForm({ lib, libs, onDone }: { lib: Library | null; libs: Library
               {others.map(o => (
                 <Check key={o.id} checked={f.excludes.includes(o.id)} onChange={() => toggle("excludes", o.id)}>
                   {o.name}
+                </Check>
+              ))}
+            </div>
+          </Field>
+          <Field
+            label="按番号排除：同番号的其他版本已在这些库里整理好时，本库不收"
+            hint="比如普通版的库选「中文字幕」「破解」：那边的版本被 mdcng 整理好以后，这里的普通版移出（整理目录进回收区），影片记录和源保留；那边还没整理的不动。只能选外部整理库。保存前会先预览影响"
+            className="sm:col-span-2"
+          >
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              {others.map(o => (
+                <Check key={o.id} checked={f.edition_excludes.includes(o.id)} disabled={!o.external_dir && !f.edition_excludes.includes(o.id)}
+                  onChange={() => toggle("edition_excludes", o.id)}>
+                  {o.name}{!o.external_dir && <span className="text-muted">（非外部整理库）</span>}
                 </Check>
               ))}
             </div>

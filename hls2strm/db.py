@@ -38,7 +38,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_LIBRARY_ID = 1
 JSON_FIELDS = ("models", "categories", "tags")
-LIBRARY_LINKS = ("sources", "excludes")  # 输出库的来源库、排除库（库 id 列表）
+LIBRARY_LINKS = ("sources", "excludes", "edition_excludes")  # 输出库的来源库、排除库、版本排除库（库 id 列表）
 
 SCHEMA_V1 = [
     """CREATE TABLE IF NOT EXISTS settings (
@@ -378,10 +378,15 @@ async def _migrate_v24(conn: aiosqlite.Connection) -> None:
 from .maintenance_schema import migrate as _migrate_v27
 
 
+async def _migrate_v28(conn: aiosqlite.Connection) -> None:
+    # 版本排除库：同番号的其他版本已在这些库里写出并整理好时，本库不收（见 docs/edition-excludes.md）
+    await conn.execute("ALTER TABLE libraries ADD COLUMN edition_excludes TEXT NOT NULL DEFAULT '[]'")
+
+
 MIGRATIONS = [_migrate_v1, _migrate_v2, _migrate_v3, _migrate_v4, _migrate_v5, _migrate_v6, _migrate_v7,
               _migrate_v8, _migrate_v9, _migrate_v10, _migrate_v11, _migrate_v12, _migrate_v13, _migrate_v14,
               _migrate_v15, _migrate_v16, _migrate_v17, _migrate_v18, _migrate_v19, _migrate_v20, _migrate_v21, _migrate_v22, _migrate_v23, _migrate_v24, _migrate_v25,
-              _migrate_v26, _migrate_v27]
+              _migrate_v26, _migrate_v27, _migrate_v28]
 WORK_LIST_FIELDS = ("title", "duration", "thumb_url", "preview_url", "views", "likes")
 WORK_DETAIL_FIELDS = ("title", "duration", "cover_url", "release_date", "quality", "views", "favs", "models",
                       "categories", "tags", "maker", "director", "series")
@@ -1231,12 +1236,12 @@ class Database:
 
     async def create_library(self, name: str, dir: str, path_template: str = "", rule: dict | None = None,
                              external_dir: str = "", sources: list[int] = (), excludes: list[int] = (),
-                             versions: str = "") -> int:
+                             versions: str = "", edition_excludes: list[int] = ()) -> int:
         cur = await self._write(
             "INSERT INTO libraries(name, dir, path_template, rule, external_dir, sources, excludes, versions, "
-            "created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "edition_excludes, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (name, dir, path_template, json.dumps(rule, ensure_ascii=False) if rule else "", external_dir,
-             json.dumps(list(sources)), json.dumps(list(excludes)), versions, now()),
+             json.dumps(list(sources)), json.dumps(list(excludes)), versions, json.dumps(list(edition_excludes)), now()),
         )
         return cur.lastrowid
 
@@ -1377,8 +1382,10 @@ class Database:
         )
         return [dict(r) for r in rows]
 
-    async def pull_from_sources(self, library_id: int, sources: list[int], excludes: list[int]) -> int:
-        """来源库里已写出、且不在排除库里的影片加入该库（via=source，先不写文件），返回新加入数。"""
+    async def pull_from_sources(self, library_id: int, sources: list[int], excludes: list[int],
+                                editions: list[tuple[int, str, str]] = ()) -> int:
+        """来源库里已写出、且不在排除库里的影片加入该库（via=source，先不写文件），返回新加入数。
+        editions：版本排除库（见 _edition_match），同番号的其他版本已在那里整理好的也不拉入。"""
         if not sources:
             return 0
         sql = f"""INSERT OR IGNORE INTO outputs(video_id, library_id, via)
@@ -1389,7 +1396,76 @@ class Database:
             sql += f""" AND NOT EXISTS (SELECT 1 FROM outputs x WHERE x.video_id=s.video_id
                                           AND x.library_id IN ({",".join("?" * len(excludes))}))"""
             params += excludes
+        if editions:
+            cond, extra = self._edition_exists("v", list(editions))
+            sql += f" AND NOT {cond}"
+            params += extra
         return (await self._write(sql, params)).rowcount
+
+    # ---- 版本排除（按番号，见 docs/edition-excludes.md） ----
+
+    @staticmethod
+    def _edition_match(editions: list[tuple[int, str, str]]) -> tuple[str, list]:
+        """兄弟版本的输出 x 在版本排除库里、而且已整理（strm 在该库整理目录下、不在回收区）。
+        editions：[(库 id, 整理目录前缀, 回收区前缀)]，前缀都以路径分隔符结尾。"""
+        conds, params = [], []
+        for lib_id, prefix, trash in editions:
+            conds.append("(x.library_id=? AND substr(x.strm_path,1,?)=? AND substr(x.strm_path,1,?)!=?)")
+            params += [lib_id, len(prefix), prefix, len(trash), trash]
+        return "(" + " OR ".join(conds) + ")", params
+
+    def _edition_exists(self, alias: str, editions: list[tuple[int, str, str]]) -> tuple[str, list]:
+        """影片 alias 有同番号的其他版本（活跃）已在版本排除库里整理好：EXISTS 子查询。番号空的不算兄弟。"""
+        match, params = self._edition_match(editions)
+        # CROSS JOIN 固定连接顺序：先按番号索引找兄弟，再按主键查它的输出；否则 SQLite 会按库扫全部输出（每部十几万行）
+        return (f"""EXISTS (SELECT 1 FROM videos e CROSS JOIN outputs x ON x.video_id=e.id
+                           WHERE e.code_key={alias}.code_key AND {alias}.code_key!='' AND e.id!={alias}.id
+                             AND e.status='active' AND {match})""", params)
+
+    async def edition_blocked(self, video_id: int, editions: list[tuple[int, str, str]]) -> bool:
+        if not editions:
+            return False
+        cond, params = self._edition_exists("v", editions)
+        return await self._one(f"SELECT 1 FROM videos v WHERE v.id=? AND {cond}", (video_id, *params)) is not None
+
+    async def edition_siblings(self, video_ids: list[int], editions: list[tuple[int, str, str]]) -> dict[int, list[dict]]:
+        """这些影片同番号的其他版本里，已在版本排除库写出并整理好的：{影片 id: [{video_id, slug, library_id, strm_path}]}。"""
+        if not video_ids or not editions:
+            return {}
+        match, params = self._edition_match(editions)
+        out: dict[int, list[dict]] = {}
+        for start in range(0, len(video_ids), 500):
+            chunk = list(video_ids[start:start + 500])
+            rows = await self._all(
+                f"""SELECT v.id AS for_id, e.id AS video_id, e.slug, x.library_id, x.strm_path
+                    FROM videos v CROSS JOIN videos e ON e.code_key=v.code_key AND e.id!=v.id AND e.status='active'
+                    CROSS JOIN outputs x ON x.video_id=e.id
+                    WHERE v.id IN ({",".join("?" * len(chunk))}) AND v.code_key!='' AND {match}
+                    ORDER BY v.id, x.library_id, e.id""", [*chunk, *params], bulk=True)
+            for r in rows:
+                d = dict(r)
+                out.setdefault(d.pop("for_id"), []).append(d)
+        return out
+
+    async def edition_drops(self, library_id: int, editions: list[tuple[int, str, str]]) -> list[dict]:
+        """该库里因为同番号的其他版本已在版本排除库整理好而要移出的输出：
+        [{video_id, strm_path, slug, siblings: [兄弟的 strm 路径]}]。从版本排除库里已整理的输出查起，走番号索引。"""
+        if not editions:
+            return []
+        match, params = self._edition_match(editions)
+        rows = await self._all(
+            f"""SELECT o.video_id, o.strm_path, v.slug, x.strm_path AS sibling_path
+                FROM outputs x JOIN videos e ON e.id=x.video_id
+                JOIN videos v ON v.code_key=e.code_key AND v.id!=e.id
+                JOIN outputs o ON o.video_id=v.id AND o.library_id=?
+                WHERE {match} AND e.status='active' AND e.code_key!=''
+                ORDER BY o.video_id""", [library_id, *params], bulk=True)
+        out: dict[int, dict] = {}
+        for r in rows:
+            item = out.setdefault(r["video_id"], {"video_id": r["video_id"], "strm_path": r["strm_path"],
+                                                  "slug": r["slug"], "siblings": []})
+            item["siblings"].append(r["sibling_path"])
+        return list(out.values())
 
     async def pending_outputs(self, library_id: int, seen_before: int) -> list[dict]:
         """该库里还没写文件、且首次出现早于 seen_before 的影片。"""
