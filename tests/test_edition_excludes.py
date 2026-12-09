@@ -123,6 +123,30 @@ def test_preview_apply_and_no_write_back(make_store, boot, tmp_path):
     asyncio.run(run())
 
 
+def test_shared_directory_counted_once(make_store, boot, tmp_path):
+    """两部普通版放在同一个整理目录里、兄弟版本都整理好了：预览按目录算一个；执行后两个 strm 都删掉，目录整个进回收区。"""
+    async def run():
+        db, store, engine, normal, u, asia, crack, mdc = await setup(make_store, boot, tmp_path)
+        try:
+            shared = mdc / "asia" / "ABC" / "ABC-001"
+            (mdc / "asia" / "ABC" / "ABC-003" / "ABC-003.strm").rename(shared / "ABC-003.strm")
+            await engine.strm.locate(engine._library(asia))
+            extra = await seed(db, store, "abc-003-u", "ABC-003", uncensored=True)
+            await engine.add_to_library([extra], crack)
+            scrape(store.output_dir / "u", mdc / "u", "ABC-003-U")
+            await engine.strm.locate(engine._library(crack))
+            preview = await save_editions(engine, asia, [crack])
+            counts = preview["state"]["_preview"]["counts"]
+            assert (counts["edition_removed"], counts["edition_dirs"], counts["edition_groups"]) == (2, 1, 2)
+            job = await engine.operations.approve(preview["id"], preview["state"]["preview_token"])
+            assert not (await wait_job(db, job))["state"].get("partial_failure")
+            assert not shared.exists() and strm_codes(mdc / "asia") == {"ABC-002"}
+            assert list((mdc / "asia" / TRASH_DIR).rglob("ABC-001.nfo"))
+        finally:
+            await engine.stop()
+    asyncio.run(run())
+
+
 def test_sibling_scraped_later_then_gone(make_store, boot, tmp_path):
     """兄弟版本之后整理好：归并自动移出；兄弟版本被移出「破解」：本库按正常归并重新收回（写回收件目录）。"""
     async def run():

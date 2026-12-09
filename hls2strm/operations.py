@@ -64,7 +64,7 @@ class Operations:
         planner = Planner(self.e,request)
         counts = {"matched":0,"added":0,"removed":0,"rewritten":0,"archived":0,"kept":0,"unknown":0,"relocated":0,"skipped":0,"already_exists":0,"tasks":0,
                   "edition_groups":0,"edition_removed":0,"edition_dirs":0,"edition_inbox":0}
-        samples,edition_samples,edition_keys = [],[],set()
+        samples,edition_samples,edition_keys,edition_dirs = [],[],set(),set()
         fingerprint = hashlib.sha256(digest(baseline).encode())
         if save:
             await self.db._write("DELETE FROM operation_items WHERE preview_id=?",(job_id,))
@@ -95,8 +95,11 @@ class Operations:
                         counts["relocated"] += int(effect.get("relocate", False))
                         if effect.get("edition"):
                             counts["edition_removed"] += 1
-                            if effect["had_file"]:
-                                counts["edition_dirs" if effect["scraped"] else "edition_inbox"] += 1
+                            if effect["had_file"] and effect["scraped"]:
+                                # 多部片放一个目录时按目录算一个（都移出后整个进回收区，否则只删 strm）
+                                edition_dirs.add(os.path.dirname(item["before"][effect["library_id"]]["strm_path"]))
+                            elif effect["had_file"]:
+                                counts["edition_inbox"] += 1
                             edition_keys.add(item.get("code_key") or item["slug"])
                             if len(edition_samples)<50:
                                 edition_samples.append({"video_id":video_id,"slug":item["slug"],"title":item["title"],"library_id":effect["library_id"],
@@ -125,6 +128,7 @@ class Operations:
             counts["requested"] = len(set(request["payload"]["ids"]))
         if request["kind"]=="library":
             counts["edition_groups"] = len(edition_keys)
+            counts["edition_dirs"] = len(edition_dirs)
             result["configuration"] = {"before":{k:planner.old.get(k,[]) for k in planner.desired} if planner.old else None,"after":planner.desired}
             if counts["edition_removed"]:
                 result["edition_samples"] = edition_samples
@@ -132,7 +136,7 @@ class Operations:
                 days = self.e.store.current.trash_days
                 result["warnings"].append(
                     f"按番号排除：{counts['edition_groups']} 组番号、{counts['edition_removed']} 部移出，因为同番号的其他版本已在版本排除库里整理好。"
-                    f"已整理的独占目录（{counts['edition_dirs']} 个）整个移进回收区 {trash or '（整理目录下的 '+TRASH_DIR+'）'}，"
+                    f"已整理的目录 {counts['edition_dirs']} 个，整个移进回收区 {trash or '（整理目录下的 '+TRASH_DIR+'）'}，"
                     + (f"按移入日期分目录、保留原相对路径，保留 {days} 天，到期前可以手动搬回；" if days > 0 else "回收区保留天数是 0，会直接删除；")
                     + f"目录里还有别的影片文件时只删本片的 strm；还在收件目录的 {counts['edition_inbox']} 部只删 strm。影片记录、源和播放记录都保留。")
                 result["warnings"].append("执行时逐部核对兄弟版本的 strm 还在磁盘上，不在的跳过；预览之后才整理好的兄弟版本，由之后的归并自动移出。")
