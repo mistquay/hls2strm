@@ -45,12 +45,13 @@ export function Delist() {
   const s = records.data?.settings;
   const counts = records.data?.counts ?? {};
   const checkAll = async () => {
-    const n = candidates.data?.total ?? 0;
+    const ids = candidates.data?.items.map(c => c.video_id) ?? [];
+    const n = ids.length;
     if (!await ask(`复核这 ${n} 部并下架确认失效的`, <>
       每部先联网复核一次：每个源的每条线路取地址、读 CDN，再到其他站找同版本。都不行的，隔 {s?.min_hours} 小时再复核一次，
       仍不行才下架：删掉 strm，刮削目录进回收区（{s?.trash_days} 天后自动清），并拉黑。复核时能播的保留。
     </>, { confirmText: "开始复核", danger: true })) return;
-    const r = await run(() => api.post<{ job_id: number; count: number }>("/api/delist/check", { all: true }),
+    const r = await run(() => api.post<{ job_id: number; count: number }>("/api/delist/check", { video_ids: ids }),
       { success: r => `已排 ${r.count} 部复核，任务 #${r.job_id}`, invalidate: INVALIDATE });
     if (r) navigate("jobs", { job: String(r.job_id) });
   };
@@ -78,8 +79,8 @@ export function Delist() {
         <Help summary="判定规则">
           <ol className="list-decimal space-y-1 pl-5">
             <li>候选：本版本每个能用的源（站点启用、有启用线路）都已连续失败到阈值，或源站已下架。只有停用站点的源不算失效。</li>
-            <li>复核：每个源的每条线路取地址、读 CDN 首包（每步最多 30 秒）；都不行再到每个启用的站按番号找同版本。</li>
-            <li>站点被拦截、本服务连接排队、找源超时、整站 6 小时内都没有成功播放过：结果不确定，不算失败，一小时后再查。</li>
+            <li>复核：每个源（包括源站曾报下架的）的每条线路取地址、读 CDN 首包（每步最多 60 秒）；都不行再到每个启用的站按番号找同版本。</li>
+            <li>站点被拦截、本服务排队超时、找源超时或报错、这个站最近能播的几部影片现在也播不了（阳性对照失败）：结果不确定，不算失败，一小时后再查。</li>
             <li>确定失败要两次，相隔不少于复核间隔，才下架。复核时能播就保留，连续失败清零。</li>
           </ol>
         </Help>
@@ -94,7 +95,7 @@ export function Delist() {
         : candidates.isFetching ? <p className="text-sm text-muted">计算中…</p>
         : candidates.error ? <p className="text-err">{candidates.error.message}</p>
         : <>
-          <p className="mb-2 text-sm">共 {candidates.data?.total ?? 0} 部候选。确认后仍要经过两次复核才会真正下架。</p>
+          <p className="mb-2 text-sm">共 {candidates.data?.total ?? 0} 部候选。确认后只复核这张清单里、届时仍满足条件的影片，仍要经过两次复核才会真正下架。</p>
           <Table>
             <thead><tr><Th>影片</Th><Th>源</Th><Th>会删的路径</Th></tr></thead>
             <tbody>

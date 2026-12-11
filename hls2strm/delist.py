@@ -4,10 +4,10 @@
 1. 候选（只看本地记录，不联网）：本版本每个能用的源（source_policy.eligible：站点启用、有启用的线路）都已连续失败
    至少「失效判定失败次数」（delist_min_failures，默认 3）次，或者源站已下架（status=gone）。只有停用站点的源不算失效。
    只看本版本自己的源：-U 版借普通版的源能播（edition_fallback），不算 -U 版有源。
-2. 复核（后台子任务 delist_check，联网）：每个源的每条启用线路取地址、读 CDN 首包，给足时间（CHECK_TIMEOUT）；
-   都不行再到每个启用、能按番号找的站点找同版本（Engine.probe_video，不看补源负缓存）。
+2. 复核（后台子任务 delist_check，联网）：每个源（含源站曾报下架的，重新查）的每条启用线路取地址、读 CDN 首包，
+   给足时间（CHECK_TIMEOUT）；都不行再到每个启用、能按番号找的站点找同版本（Engine.probe_video，不看补源负缓存）。
    - 任何一个能播：保留，记 kept。
-   - 结果不确定（被拦截、本服务连接排队、找源超时或报错、这个站近 SITE_ALIVE_HOURS 小时整站都没有成功播放过）：
+   - 结果不确定（被拦截、本服务连接排队、找源超时或报错、阳性对照失败：这个站最近能播的几部现在也播不了）：
      不算失败，一小时后再查；不确定到「最多尝试次数」就放弃、保留。
    - 确定失败：第一次记下时间，隔「失效复核间隔」（delist_min_hours，默认 24 小时）再复核一次，还失败才下架。
 
@@ -42,6 +42,7 @@ from .codes import edition
 from .errors import Blocked, Deferred, FetchError, NotFound, ParseError, PoolBusy
 from .file_changes import guarded
 from .parser import VideoGone
+from .runtime import attempt_wait_state
 from .sites import SITES, get_site
 from .source_policy import eligible
 from .trash import exclusive, inside, own_files, retire, stash_files
@@ -50,9 +51,10 @@ from .writer import OUTPUT_SUFFIXES, OutputWriter
 log = logging.getLogger(__name__)
 
 REASON = "失效下架"  # collection_exclusions.reason 的前缀，认出哪些黑名单是这里加的
-CHECK_TIMEOUT = 30  # 复核时取地址、读清单、读首包各最多等几秒（播放时只等「单源 / 线路尝试时限」）
+CHECK_TIMEOUT = 60  # 复核时取地址、读清单、读首包各最多等几秒（播放时只等「单源 / 线路尝试时限」）；
+# 要比连接排队时限（30 秒）、解题服务（60 秒）长，免得本服务自己排队被当成源失败
 UNSURE_RETRY = 3600  # 复核结果不确定时多久后再查
-SITE_ALIVE_HOURS = 6  # 这个站这么久之内有别的影片成功播放过，才相信这部的失败是这部自己的问题
+CONTROL_SAMPLES = 3  # 阳性对照：判某个源失效前，先拿这个站最近播放成功过的几部影片试，有一部能播才算站点正常
 SITE_ALIVE_CACHE = 600
 PRIORITY = 0
 PROBE_STATUS = {"found": "找到", "none": "没有", "failed": "查找失败", "timeout": "查找超时"}
@@ -273,28 +275,40 @@ class Delister:
 
     # ---- 复核（联网） ----
 
-    async def _site_alive(self, site: str) -> bool:
-        """这个站最近 SITE_ALIVE_HOURS 小时有没有影片成功播放过（整站故障时不判任何一部失效）。"""
+    async def _site_alive(self, site: str, exclude: int) -> bool:
+        """阳性对照：这个站现在还能不能播别的影片。拿最近播放成功过的几部（db.health_samples）按同样的方法复核，
+        有一部能播就算站点正常；都不行（CDN 整体 403、整站被挡、本服务出口有问题）就不判任何一部失效。结果缓存几分钟。"""
         cached = self._alive.get(site)
         if cached and cached[0] > time.monotonic():
             return cached[1]
-        alive = await self.db._one("SELECT 1 FROM sources WHERE site=? AND last_ok_at>? LIMIT 1",
-                                   (site, int(time.time()) - SITE_ALIVE_HOURS * 3600), bulk=True) is not None
+        alive = False
+        for src in await self.db.health_samples(site, None, CONTROL_SAMPLES + 1):
+            if src["video_id"] == exclude:
+                continue
+            v = await self.db.get_video_by_id(src["video_id"])
+            if v is not None and (await self._try_source(v, src))[0] == "ok":
+                alive = True
+                break
         self._alive[site] = (time.monotonic() + SITE_ALIVE_CACHE, alive)
+        if not alive:
+            log.info("失效复核：%s 最近能播的影片现在也播不了，可能是站点故障，这次不判失效", SITES[site].label)
         return alive
 
     async def _probe(self, r) -> None:
         await asyncio.wait_for(self.e.resolver.selection._probe(r, None, CHECK_TIMEOUT), CHECK_TIMEOUT * 3)
 
-    async def verify_source(self, v: dict, src: dict) -> tuple[str, str]:
-        """真去取一次这个源的地址、读 CDN 首包。返回 (ok / dead / unsure, 说明)。多线路的每条启用线路都试。"""
+    async def _try_source(self, v: dict, src: dict) -> tuple[str, str]:
+        """真去取一次这个源的地址、读 CDN 首包（多线路的每条启用线路都试）。返回 (ok / dead / unsure, 说明)。
+        不改失败记录；本服务自己排队超时（连接额度、限速）算不确定。"""
         resolver = self.e.resolver
         site = get_site(src["site"])
         label = _brief(src)
+        wait_state: dict = {}
+        token = attempt_wait_state.set(wait_state)
         try:
             if site.multi_line:
                 lines = await self.db.get_lines(src["id"])
-                if not lines:
+                if not lines or src["status"] == "gone":
                     await asyncio.wait_for(resolver._refresh_detail(v, src, site), CHECK_TIMEOUT)
                     lines = await self.db.get_lines(src["id"])
                 ranked = resolver.rank_lines(site, lines)
@@ -305,40 +319,58 @@ class Delister:
                     try:
                         r = await asyncio.wait_for(resolver.line_stream(v, src, ln), CHECK_TIMEOUT)
                         await self._probe(r)
-                    except (Blocked, PoolBusy):
+                    except (Blocked, PoolBusy, NotFound, VideoGone):
                         raise
-                    except (NotFound, VideoGone, FetchError, ParseError, TimeoutError, OSError, CurlError,
-                            ValueError, KeyError) as e:
+                    except TimeoutError:
+                        if wait_state.get("local_timeout"):
+                            raise
+                        errors.append(f"{ln['line']}：超时")
+                        continue
+                    except (FetchError, ParseError, OSError, CurlError, ValueError, KeyError) as e:
                         errors.append(f"{ln['line']}：{str(e) or type(e).__name__}")
                         continue
-                    await self.db.source_ok(src["id"])
                     return "ok", f"{label} 线路 {ln['line']} 能播"
-                message = "；".join(errors)
-            else:
-                r = await asyncio.wait_for(resolver._ensure(v, src, 60), CHECK_TIMEOUT)
-                try:
-                    await self._probe(r)
-                except (FetchError, ParseError, TimeoutError, OSError, CurlError):
-                    # 缓存的地址可能过期了：强制换新再读一次
-                    r = await asyncio.wait_for(resolver._ensure(v, src, 60, stale=r.url), CHECK_TIMEOUT)
-                    await self._probe(r)
-                await self.db.source_ok(src["id"])
-                return "ok", f"{label} 能播"
+                return "dead", f"{label}：" + "；".join(errors)
+            r = await asyncio.wait_for(resolver._ensure(v, src, 60, stale=src["stream_url"] if src["status"] == "gone" else None),
+                                       CHECK_TIMEOUT)
+            try:
+                await self._probe(r)
+            except (FetchError, ParseError, TimeoutError, OSError, CurlError):
+                # 缓存的地址可能过期了：强制换新再读一次
+                r = await asyncio.wait_for(resolver._ensure(v, src, 60, stale=r.url), CHECK_TIMEOUT)
+                await self._probe(r)
+            return "ok", f"{label} 能播"
         except Blocked as e:
             return "unsure", f"{label}：站点拦截中（{e}）"
         except PoolBusy:
             return "unsure", f"{label}：本服务连接排队超时"
         except (NotFound, VideoGone) as e:
-            message = f"源站页面不存在（{e}）"
-        except (FetchError, ParseError, TimeoutError, OSError, CurlError, ValueError, KeyError) as e:
-            message = str(e) or type(e).__name__
+            return "dead", f"{label}：源站页面不存在（{e}）"
+        except TimeoutError:
+            if wait_state.get("local_timeout"):
+                return "unsure", f"{label}：本服务排队等待超时"
+            return "dead", f"{label}：超过 {CHECK_TIMEOUT} 秒没有响应"
+        except (FetchError, ParseError, OSError, CurlError, ValueError, KeyError) as e:
+            return "dead", f"{label}：{str(e) or type(e).__name__}"
+        finally:
+            attempt_wait_state.reset(token)
+
+    async def verify_source(self, v: dict, src: dict) -> tuple[str, str]:
+        """复核一个源：能播就清掉它的连续失败；失败时先做阳性对照（这个站别的影片能不能播），站点有问题就算不确定。"""
+        state, message = await self._try_source(v, src)
+        if state == "ok":
+            await self.db.source_ok(src["id"])
+            return state, message
+        if state == "unsure":
+            return state, message
         await self.db.source_failed(src["id"], f"失效复核：{message}")
-        if not await self._site_alive(src["site"]):
-            return "unsure", f"{label}：{message}（但 {SITE_ALIVE_HOURS} 小时内整站没有成功播放过，可能是站点故障）"
-        return "dead", f"{label}：{message}"
+        if not await self._site_alive(src["site"], v["id"]):
+            return "unsure", f"{message}（这个站最近能播的影片现在也播不了，可能是站点故障）"
+        return "dead", message
 
     async def _verify_all(self, v: dict, skip: set[int]) -> tuple[bool, list[str], list[str]]:
-        """复核本版本能用的源（skip 里的已经查过）。返回 (有能播的, 失败说明, 不确定说明)。"""
+        """复核本版本的源（skip 里的已经查过）：能用的源，和源站曾报下架的源（重新查一次，可能又上架了）。
+        返回 (有能播的, 失败说明, 不确定说明)。"""
         sources = await self.db.get_sources(v["id"])
         lines = await self.db.lines_for([x["id"] for x in sources])
         dead, unsure = [], []
@@ -346,10 +378,8 @@ class Delister:
             if src["id"] in skip:
                 continue
             skip.add(src["id"])
-            if src["status"] == "gone" and src["site"] in SITES:
-                dead.append(f"{_brief(src)}：源站已下架")
-                continue
-            if not eligible(src, self.settings, lines.get(src["id"], [])):
+            check = {**src, "status": "active"} if src["status"] == "gone" else src
+            if not eligible(check, self.settings, lines.get(src["id"], [])):
                 continue
             state, message = await self.verify_source(v, src)
             if state == "ok":

@@ -267,20 +267,65 @@ def test_unsure_and_alive_checks_do_not_delist(make_store, boot, tmp_path, monke
             assert (await db._one("SELECT state FROM delistings WHERE video_id=?", (u,)))["state"] == "kept"
             assert (mdc / "ABC" / "ABC-001-破解").exists()
 
-            # 整站近 6 小时没有任何成功播放：失败不算这部的问题
-            monkeypatch.undo()
-            await fail(db, u, 3)
-            await db._write("UPDATE sources SET last_ok_at=NULL")
+        finally:
+            await engine.stop()
+    asyncio.run(run())
 
-            async def broken(*a, **kw):
-                raise FetchError("连不上")
-            monkeypatch.setattr(engine.resolver, "_ensure", broken)
-            state, msg = await d.verify_source(await db.get_video_by_id(u), (await db.get_sources(u))[0])
-            assert state == "unsure" and "站点故障" in msg
-            await db._write("UPDATE sources SET last_ok_at=? WHERE video_id=?", (int(time.time()), normal))
+
+def test_verify_real_paths_and_positive_control(make_store, boot, tmp_path, monkeypatch):
+    """真走取地址 + 读 CDN：能播返回 ok 并清零；失败时先拿这个站最近能播的影片做对照，对照也播不了算不确定；
+    本服务自己排队超时算不确定；多线路源一条不行试下一条。"""
+    from hls2strm.runtime import attempt_wait_state
+    async def run():
+        db, store, engine, normal, u, other, crack, mdc = await setup(make_store, boot, tmp_path)
+        try:
+            d = engine.delister
+            await fail(db, u, 3)
+            v = await db.get_video_by_id(u)
+            src = (await db.get_sources(u))[0]
+            assert (await d.verify_source(v, src))[0] == "ok"  # 缓存的地址、FakeFetcher 的清单和 TS 首包
+            assert (await db.get_sources(u))[0]["fail_streak"] == 0
+
+            real_ensure = engine.resolver._ensure
+            async def ensure(owner, source, need, **kw):
+                if owner["id"] == u:
+                    raise FetchError("连不上")
+                return await real_ensure(owner, source, need, **kw)
+            monkeypatch.setattr(engine.resolver, "_ensure", ensure)
+            await db._write("UPDATE sources SET last_ok_at=? WHERE video_id IN (?,?)", (int(time.time()), normal, other))
+            state, msg = await d.verify_source(v, (await db.get_sources(u))[0])
+            assert state == "dead" and "连不上" in msg  # 对照（同站别的影片）能播：是这部自己的问题
+            assert (await db.get_sources(u))[0]["fail_streak"] == 1
+
+            async def all_broken(owner, source, need, **kw):
+                raise FetchError("CDN 整体 403")
+            monkeypatch.setattr(engine.resolver, "_ensure", all_broken)
             d._alive.clear()
-            state, msg = await d.verify_source(await db.get_video_by_id(u), (await db.get_sources(u))[0])
-            assert state == "dead" and "连不上" in msg
+            state, msg = await d.verify_source(v, (await db.get_sources(u))[0])
+            assert state == "unsure" and "站点故障" in msg
+
+            async def queued(owner, source, need, **kw):
+                attempt_wait_state.get()["local_timeout"] = True
+                raise TimeoutError
+            monkeypatch.setattr(engine.resolver, "_ensure", queued)
+            assert (await d.verify_source(v, (await db.get_sources(u))[0]))[0] == "unsure"
+
+            # 多线路：第一条线路不行，第二条能播
+            await db.upsert_detail("javmost", SourceDetail(key="ABC-001-UNCENSORED-EDIT", code="ABC-001", title="x",
+                                                           uncensored=True, lines=[("DOO", "l1"), ("DOOD", "l2")]),
+                                   "abc-001-u", store.current.site_rank, video_id=u)
+            jm = next(x for x in await db.get_sources(u) if x["site"] == "javmost")
+            tried = []
+            async def line_stream(owner, source, ln, need=60):
+                tried.append(ln["line"])
+                if ln["line"] == "DOO":
+                    raise FetchError("线路坏了")
+                return Resolved(owner, source, SITES["javmost"], ln)
+            async def probe(r):
+                pass
+            monkeypatch.setattr(engine.resolver, "line_stream", line_stream)
+            monkeypatch.setattr(d, "_probe", probe)
+            assert (await d.verify_source(v, jm))[0] == "ok" and tried == ["DOO", "DOOD"]
         finally:
             await engine.stop()
     asyncio.run(run())
@@ -449,3 +494,19 @@ def test_api_preview_check_and_restore(tmp_path, monkeypatch):
         assert client.delete(f"/api/maintenance/exclusions/{vid}/0/{job['job_id']}").status_code == 200
         assert client.get("/api/delist?state=restored").json()["total"] == 1
         assert client.post(f"/api/delist/{vid}/restore").status_code == 409
+
+
+def test_gone_sources_are_rechecked(make_store, boot, tmp_path):
+    """源站曾报下架（gone）的源复核时重新查一次：现在能播就保留，不直接算失效。"""
+    async def run():
+        db, store, engine, normal, u, other, crack, mdc = await setup(make_store, boot, tmp_path)
+        try:
+            await db._write("UPDATE sources SET status='gone' WHERE video_id=?", (u,))
+            engine.fetcher.ids["abc-001-u"] = 4242  # 源站页面又能打开了
+            assert await engine.delister.evaluate(await db.get_video_by_id(u))  # 候选
+            ok, dead, unsure = await engine.delister._verify_all(await db.get_video_by_id(u), set())
+            assert ok and not dead
+            assert (await db.get_sources(u))[0]["status"] == "active"  # 取到地址就复活
+        finally:
+            await engine.stop()
+    asyncio.run(run())
