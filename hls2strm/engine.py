@@ -34,6 +34,7 @@ from .file_changes import guarded
 from .codes import edition, work_slug
 from .config import BootConfig, Settings, SettingsStore, check_path_template
 from .db import DEFAULT_LIBRARY_ID, Database
+from .errors import Deferred
 from .fetcher import Blocked, FetchError, Fetcher, NotFound
 from .observability import Metrics
 from .job_history import capture_task_logs
@@ -98,7 +99,7 @@ class Engine:
         self.metrics = metrics
         self.resolver = Resolver(db, fetcher, store, metrics)  # 播放和画质探测共用：同一个源取地址只抓一次
         self.resolver.quality.on_change = self._quality_changed
-        self.resolver.on_play_failure = self._queue_play_probe
+        self.resolver.on_play_failure = self._after_play_failure
         self.snapshot_dir = boot.data_dir / "snapshots"
         self.paused = False
         self.blocked: dict[str, float] = {}  # 站点 -> 被拦截到什么时候
@@ -112,6 +113,8 @@ class Engine:
         self.maintenance = Maintenance(self)
         from .metadata_fallback import MetadataFallback
         self.metadata = MetadataFallback(self, boot.data_dir)
+        from .delist import Delister
+        self.delister = Delister(self)
         self._workers: list[asyncio.Task] = []
         self._scheduler: asyncio.Task | None = None
         self._subscription_schedule_started_at = time.time()
@@ -278,7 +281,7 @@ class Engine:
                        "metadata_preview": self.metadata.preview, "metadata_apply": self.metadata.apply,
                        "source_remove": self._do_source_remove, "source_restore": self._do_source_restore,
                        "preview":self.operations.preview,"apply_preview":self.operations.apply,"selection_prepare":self.operations.selected,
-                       "prefix_stats":self._do_prefix_stats}[task["kind"]]
+                       "prefix_stats":self._do_prefix_stats, "delist_check": self.delister.do_check}[task["kind"]]
             result = await handler(job, task)
             await self.db.finish_task(tid, "done", duration_ms=int((time.monotonic() - t0) * 1000), result=result if isinstance(result,dict) else None)
             log.info("子任务 #%d %s %s 完成（%.1fs）", tid, task["kind"], task["target"], time.monotonic() - t0)
@@ -318,6 +321,9 @@ class Engine:
         except ScopeChanged as e:
             await self.db.finish_task(tid,"failed",str(e))
             finished = True
+        except Deferred as e:
+            await self.db.finish_task(tid, "pending", str(e), next_run_at=int(e.until), refund_attempt=not e.count)
+            log.info("子任务 #%d %s %s 稍后再做：%s", tid, task["kind"], task["target"], e)
         except Exception as e:
             finished = await self._retry_or_fail(task, e)
         finally:
@@ -1011,6 +1017,12 @@ class Engine:
         log.info("新建任务 #%d「%s」", job_id, name)
         self.notify()
         return job_id
+
+    async def _after_play_failure(self, slug: str) -> None:
+        """播放失败（每部每小时最多一次）：开了现场找源就排后台补源；开了失效自动下架就看要不要排失效复核。"""
+        if self.store.current.play_discover:
+            await self._queue_play_probe(slug)
+        await self.delister.on_play_failure(slug)
 
     async def _queue_play_probe(self, slug: str) -> None:
         """失败影片补源使用正常任务队列，尊重负缓存、删源记录和一小时去重。"""

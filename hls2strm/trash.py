@@ -96,6 +96,63 @@ def retire(d: Path, ext: Path, days: int, today: dt.date | None = None) -> Path 
     return target
 
 
+def stash_files(files: list[Path], ext: Path, days: int, today: dt.date | None = None) -> list[tuple[str, str]]:
+    """把整理目录里的几个文件（共享目录里只属于某一部片的 nfo、图片等）移进回收区，保留相对路径；days 为 0 直接删。
+    返回 [(原路径, 去向)]，直接删时去向为空串。不在整理目录下、已经不在了的跳过。之后删掉空出来的上级目录。"""
+    moved = []
+    for f in files:
+        try:
+            if not inside(f, ext) or not stat.S_ISREG(os.lstat(f).st_mode):
+                continue
+        except OSError:
+            continue
+        if days <= 0:
+            f.unlink()
+            moved.append((str(f), ""))
+        else:
+            target = ext / TRASH_DIR / (today or dt.date.today()).isoformat() / f.relative_to(ext)
+            n = 1
+            while os.path.lexists(target):
+                n += 1
+                target = target.with_name(f"{f.stem} ({n}){f.suffix}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(f, target)
+            moved.append((str(f), str(target)))
+    for d in dict.fromkeys(f.parent for f in files):
+        prune(d, ext)
+    return moved
+
+
+def own_files(d: Path, stem: str, versions: frozenset[str] = frozenset()) -> tuple[list[Path], list[Path]]:
+    """共享目录 d 里属于文件名为 stem 的那部片的文件（stem.nfo、stem-poster.jpg、stem.zh.srt、stem-trailer.mp4……），
+    以及认不出归属的（不带任何影片文件名前缀的 poster.jpg、extrafanart/ 这类）。返回 (属于它的, 认不出的)。
+    目录里别的影片文件名更长、也以 stem 开头时（SS-008 和 SS-008-C），归更长的那个；versions 是这部片自己的
+    多画质版本 strm 的文件名（不含扩展名），它们和它们的附属文件也算这部片的。"""
+    try:
+        entries = list(os.scandir(d))
+    except OSError:
+        return [], []
+    names = [e.name for e in entries]
+    stems = {Path(n).stem for n in names if is_media(os.path.join(d, n))}
+    # 名字最长的先认：SS-008-C.nfo 归 SS-008-C，不归 SS-008
+    owners = sorted({stem, *(s for s in stems if s not in versions)}, key=len, reverse=True)
+
+    def owner(name: str) -> str | None:
+        for s in owners:
+            if name == s or name.startswith((s + ".", s + "-", s + "_", s + " ")):
+                return s
+        return None
+
+    mine, unknown = [], []
+    for e in entries:
+        who = owner(e.name)
+        if who == stem and e.is_file(follow_symlinks=False):
+            mine.append(Path(e.path))
+        elif who is None:
+            unknown.append(Path(e.path))
+    return sorted(mine), sorted(unknown)
+
+
 def prune(start: Path, ext: Path) -> None:
     """从 start 往上删空目录，到整理目录为止（不删整理目录本身）。"""
     d = start

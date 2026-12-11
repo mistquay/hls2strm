@@ -41,9 +41,9 @@ class PlaybackSelection:
         await self.checked.close()
 
     def repair(self, slug):
-        """播放失败只排后台任务，限流并保留任务引用；不占起播时间预算。"""
+        """播放失败只排后台任务（补源、失效复核，各自看设置），限流并保留任务引用；不占起播时间预算。"""
         callback = self.resolver.on_play_failure
-        if not callback or not self.resolver.store.current.play_discover:
+        if not callback:
             return
         if self.repair_after.get(slug, 0) > time.monotonic():
             return
@@ -81,18 +81,20 @@ class PlaybackSelection:
         return await self.checked.get(cache_key, lambda: self._probe(resolved, want),
                                       self.resolver.store.current.preflight_cache_seconds)
 
-    async def _probe(self, resolved, want):
+    async def _probe(self, resolved, want, timeout=None):
+        """timeout：每一步（清单、首包）最多等几秒，默认「单源 / 线路尝试时限」；后台失效复核给更长的时间。"""
         fetcher = self.resolver.fetcher
         headers = resolved.traits.headers
         settings = self.resolver.store.current
+        wait = timeout or settings.resolve_attempt_timeout
         target = resolved.url
         playlist = target.split("?", 1)[0].lower().endswith(".m3u8")
         if playlist:
             for _ in range(4):
                 if hasattr(fetcher, "get_playlist"):
-                    raw = await fetcher.get_playlist(target, headers=headers, timeout=settings.resolve_attempt_timeout)
+                    raw = await fetcher.get_playlist(target, headers=headers, timeout=wait)
                 else:
-                    raw = await asyncio.wait_for(fetcher.get_bytes(target, headers=headers), settings.resolve_attempt_timeout)
+                    raw = await asyncio.wait_for(fetcher.get_bytes(target, headers=headers), wait)
                 body = raw.decode("utf-8", "replace")
                 if not body.lstrip().startswith("#EXTM3U"):
                     raise FetchError("CDN 没有返回有效的 HLS 清单")
@@ -113,7 +115,7 @@ class PlaybackSelection:
         session = getattr(fetcher, "preflight_session", getattr(fetcher, "media_session", fetcher.session))
         nbytes = settings.preflight_bytes * 1024
         response = await session.get(target, stream=True, headers={**headers, "Range": f"bytes=0-{nbytes-1}"},
-                                     timeout=self.resolver.store.current.resolve_attempt_timeout)
+                                     timeout=wait)
         try:
             if response.status_code not in (200, 206):
                 raise FetchError(f"媒体预检返回 HTTP {response.status_code}")
@@ -122,7 +124,7 @@ class PlaybackSelection:
                 raise FetchError("CDN 返回错误页面而非媒体")
             got = 0
             sample = b""
-            async with asyncio.timeout(settings.resolve_attempt_timeout):
+            async with asyncio.timeout(wait):
                 async for chunk in response.aiter_content():
                     if len(sample) < 32:
                         sample += chunk[:32-len(sample)]

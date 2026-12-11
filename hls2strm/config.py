@@ -142,6 +142,21 @@ class Settings(BaseModel):
         description="新片自动补源：列表任务、订阅收进新影片时，到这些站点按番号找备用源（填站点名，如 missav）；留空不自动找",
     )
     probe_recheck_days: int = Field(30, ge=1, le=3650, description="补源时某个站没有这部影片，多少天内不再去查")
+    # 失效下架（见 docs/delist.md）
+    delist_auto: bool = Field(
+        False,
+        description="失效自动下架：播放失败、而且本版本的每个源都已连续失败到「失效判定失败次数」时，后台排一次复核；"
+                    "复核（每个源的每条线路取地址并读 CDN、到其他站按番号找同版本）两次都失败、两次间隔不少于「失效复核间隔」，"
+                    "就删掉它的 strm 和刮削目录（进回收区）并拉黑。关掉时只在「失效下架」页列出候选，由你手动复核",
+    )
+    delist_min_failures: int = Field(
+        3, ge=2, le=50,
+        description="失效判定失败次数：本版本每个可用源都连续失败至少这么多次，才算候选、排复核（一次失败可能只是网络抖动）",
+    )
+    delist_min_hours: int = Field(
+        24, ge=1, le=720,
+        description="失效复核间隔（小时）：第一次复核失败后，隔这么久再复核一次，仍失败才下架。避开站点、CDN 的临时故障",
+    )
     external_sync_interval: int = Field(
         10, ge=0,
         description="外部整理库自动同步位置的间隔（分钟），0 关闭。启动后同步一次，之后定时按 strm 内容找回"

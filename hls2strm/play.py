@@ -116,6 +116,9 @@ class Resolved:
         return (self.line or self.source)["stream_expires"]
 
 
+DEAD_STREAK = 2  # 连续失败几次、还在冷却里的源，自动挑源时直接跳过（见 Resolver._skip_dead）
+
+
 class Resolver:
     """按作品挑源、维护各源的播放地址：过期前自动换新，同一个源的并发请求只抓一次。"""
 
@@ -179,6 +182,18 @@ class Resolver:
                                           s.prefer_direct and not self._can_302(get_site(x["site"]), remote),
                                           quality(x), s.site_rank(x["site"]), not self._fresh(x, 60),
                                           self.quality_key(x["height"])))
+
+    def _skip_dead(self, ranked: list[dict]) -> list[dict]:
+        """自动挑源时跳过近期确认失效的源：连续失败至少 DEAD_STREAK 次、还在失败冷却里的（冷却 5 分钟起、每次翻倍、
+        最长「失败冷却上限」）。只失败过一次的照常排在后面试，免得一次网络抖动就让单源影片几分钟播不了；
+        冷却过了会再试一次，成功就恢复。指定站点 / 线路试播不跳过。"""
+        s, t = self.store.current, time.time()
+        kept = [x for x in ranked if not (x["fail_streak"] >= DEAD_STREAK and source_cooldown(
+            x, s.source_failure_cooldown, s.source_failure_cooldown_max) > t)]
+        if len(kept) < len(ranked):
+            self.metrics.inc("play_dead_skipped", len(ranked) - len(kept))
+            trace(f"跳过 {len(ranked) - len(kept)} 个近期连续失败、还在冷却里的源")
+        return kept
 
     def want_key(self, row: dict, want: int) -> tuple[int, int]:
         """要指定档位时的排序键：有这一档的在前，其次是比它低里最接近的，最后是比它高的。"""
@@ -300,8 +315,16 @@ class Resolver:
         v = await self.db.get_video(slug.lower())
         if v is None:
             v = await self.discover(slug.lower())
+        if await self.db.is_delisted(v["id"]):
+            trace(f"{slug} 已失效下架（拉黑），不再找源")
+            raise NotFound(f"{slug} 已失效下架")
         sources = await self.db.get_sources(v["id"])
         ranked = self.rank(sources, site=site, direct_only=direct_only, remote=remote, want=want)
+        dead = 0
+        if not site:
+            dead = len(ranked)
+            ranked = self._skip_dead(ranked)
+            dead -= len(ranked)
         owners = {v["id"]: v}
         mode = self.store.current.edition_fallback
         u = edition(v["code"], v["uncensored"], v["maker"])
@@ -312,7 +335,7 @@ class Resolver:
             extras = [src for group in (await self.db.sources_for([other["id"] for other in siblings])).values() for src in group]
             if ranked and not self.store.current.subtitle_fallback:
                 extras = [src for src in extras if src["subtitle"] == ranked[0]["subtitle"]]
-            ranked += self.rank(extras, direct_only=direct_only, remote=remote, want=want)
+            ranked += self._skip_dead(self.rank(extras, direct_only=direct_only, remote=remote, want=want))
         # 先应用字幕偏好，再排除本轮失败候选，不能借排除绕过“字幕不回退”。
         before = len(ranked)
         ranked = [src for src in ranked if (src["id"], 0) not in excluded]
@@ -325,6 +348,8 @@ class Resolver:
                 return r
             if excluded:
                 raise FetchError("没有剩余可用源或线路")
+            if dead:
+                raise FetchError(f"{slug} 的源近期都连续失败，还在冷却里，先不试")
             if direct_only and self.rank(sources, site=site):
                 raise NoDirectSource(slug)
             raise NotFound(f"{slug} 没有可用的源")

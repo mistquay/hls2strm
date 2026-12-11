@@ -383,10 +383,21 @@ async def _migrate_v28(conn: aiosqlite.Connection) -> None:
     await conn.execute("ALTER TABLE libraries ADD COLUMN edition_excludes TEXT NOT NULL DEFAULT '[]'")
 
 
+async def _migrate_v29(conn: aiosqlite.Connection) -> None:
+    # 失效下架（见 docs/delist.md）：每部影片（版本）一行，记复核进度、下架原因、删了哪些路径、原来在哪些库。
+    # 黑名单本身用 collection_exclusions（library_id=0），这里只是判定与操作记录。
+    await conn.execute("""CREATE TABLE delistings (
+        video_id INTEGER PRIMARY KEY, state TEXT NOT NULL, job_id INTEGER, reason TEXT NOT NULL DEFAULT '',
+        checks INTEGER NOT NULL DEFAULT 0, first_failed_at INTEGER, checked_at INTEGER,
+        evidence TEXT NOT NULL DEFAULT '[]', removed TEXT NOT NULL DEFAULT '[]', libraries TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL, delisted_at INTEGER, restored_at INTEGER)""")
+    await conn.execute("CREATE INDEX delistings_state ON delistings(state, video_id)")
+
+
 MIGRATIONS = [_migrate_v1, _migrate_v2, _migrate_v3, _migrate_v4, _migrate_v5, _migrate_v6, _migrate_v7,
               _migrate_v8, _migrate_v9, _migrate_v10, _migrate_v11, _migrate_v12, _migrate_v13, _migrate_v14,
               _migrate_v15, _migrate_v16, _migrate_v17, _migrate_v18, _migrate_v19, _migrate_v20, _migrate_v21, _migrate_v22, _migrate_v23, _migrate_v24, _migrate_v25,
-              _migrate_v26, _migrate_v27, _migrate_v28]
+              _migrate_v26, _migrate_v27, _migrate_v28, _migrate_v29]
 WORK_LIST_FIELDS = ("title", "duration", "thumb_url", "preview_url", "views", "likes")
 WORK_DETAIL_FIELDS = ("title", "duration", "cover_url", "release_date", "quality", "views", "favs", "models",
                       "categories", "tags", "maker", "director", "series")
@@ -1286,6 +1297,16 @@ class Database:
     async def get_output(self, video_id: int, library_id: int) -> dict | None:
         row = await self._one("SELECT * FROM outputs WHERE video_id=? AND library_id=?", (video_id, library_id))
         return dict(row) if row else None
+
+    async def is_delisted(self, video_id: int) -> bool:
+        """失效下架、拉黑了的影片（版本）：播放直接失败，不再找源（见 delist.py）。"""
+        return await self._one("SELECT 1 FROM delistings WHERE video_id=? AND state='delisted'", (video_id,)) is not None
+
+    async def source_ok(self, source_id: int) -> None:
+        """后台复核时源能播（用的是缓存的地址，没经过 set_stream）：清掉连续失败。"""
+        t = now()
+        await self._write("UPDATE sources SET fail_streak=0, last_ok_at=?, last_error='' WHERE id=?", (t, source_id),
+                          invalidate=False)
 
     async def collection_blocked(self, video_id: int, library_id: int = 0) -> bool:
         from .collection_policy import blocked

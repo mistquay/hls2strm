@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from .api import _ctx
+from .delist import REASON as DELIST_REASON
 from .maintenance_plan import CleanupRequest
 from .maintenance_query import AssetFilter, list_assets
 from .request_jobs import execute
@@ -195,10 +196,64 @@ async def release(video_id: int, library_id: int, job_id: int, request: Request)
     async with _ctx(request).engine.file_changes.exclusive():
         job = await db.get_job(job_id)
         unfinished = await db._one("SELECT 1 FROM maintenance_items WHERE video_id=? AND preview_id=? AND state IN ('running','failed') LIMIT 1", (video_id, (job or {}).get("params", {}).get("preview_id", -1)))
-        if job and (job["status"] in ("running", "paused") or unfinished):
+        row = await db._one("SELECT reason FROM collection_exclusions WHERE video_id=? AND library_id=? AND job_id=?",
+                            (video_id, library_id, job_id))
+        delisted = bool(row) and library_id == 0 and row["reason"].startswith(DELIST_REASON) and await db.is_delisted(video_id)
+        if not delisted and job and (job["status"] in ("running", "paused") or unfinished):
             raise HTTPException(409, "清理尚未完成，请先重试或恢复未完成项")
-        await db._write("DELETE FROM collection_exclusions WHERE video_id=? AND library_id=? AND job_id=?", (video_id, library_id, job_id))
+        if not delisted:
+            await db._write("DELETE FROM collection_exclusions WHERE video_id=? AND library_id=? AND job_id=?", (video_id, library_id, job_id))
+    if delisted:  # 失效下架的黑名单：按「移出黑名单」处理，放回原来的库
+        await _ctx(request).engine.delister.restore(video_id)
     return {"ok": True}
+
+
+# ---- 失效下架（见 delist.py、docs/delist.md） ----
+
+def _delist_settings(request: Request) -> dict:
+    s = _ctx(request).store.current
+    return {"auto": s.delist_auto, "min_failures": s.delist_min_failures, "min_hours": s.delist_min_hours,
+            "trash_days": s.trash_days, "edition_fallback": s.edition_fallback}
+
+
+@router.get("/delist")
+async def delist_records(request: Request, state: Literal["", "checking", "delisted", "kept", "restored"] = "",
+                         offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
+    return {**await _ctx(request).engine.delister.records(state, offset, limit), "settings": _delist_settings(request)}
+
+
+@router.get("/delist/candidates")
+async def delist_candidates(request: Request, files: bool = False):
+    """存量预览：现在的全部候选（只读本地记录；files=1 时读磁盘列出每部会删的路径）。不改任何东西。"""
+    items = await _ctx(request).engine.delister.candidates(files=files)
+    return {"items": items, "total": len(items), "settings": _delist_settings(request)}
+
+
+class DelistCheck(BaseModel):
+    video_ids: list[int] = Field(default_factory=list, max_length=100000)
+    all: bool = False
+
+
+@router.post("/delist/check", status_code=202)
+async def delist_check(body: DelistCheck, request: Request):
+    """确认后排复核：all=true 时是当前全部候选（重新算一遍，不在候选里的不排）。复核仍要两次失败才下架。"""
+    delister = _ctx(request).engine.delister
+    wanted = {c["video_id"] for c in await delister.candidates()}
+    ids = sorted(wanted) if body.all else [vid for vid in body.video_ids if vid in wanted]
+    if not ids:
+        raise HTTPException(409, "没有候选：所选影片现在都不满足失效条件")
+    job = await delister.request_check(ids, stock=True)
+    if job is None:
+        raise HTTPException(409, "所选影片都已经在复核或已经下架")
+    return {"job_id": job, "count": len(ids)}
+
+
+@router.post("/delist/{video_id}/restore")
+async def delist_restore(video_id: int, request: Request):
+    try:
+        return {"libraries": await _ctx(request).engine.delister.restore(video_id)}
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from None
 
 
 @router.get("/maintenance/videos/{video_id}")

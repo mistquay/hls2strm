@@ -7,6 +7,7 @@ import { MaintenanceScan } from "@/components/maintenance-scan";
 import { MaintenanceJobs } from "@/components/maintenance-jobs";
 import { MetadataFallback } from "@/components/metadata-fallback";
 import { LibraryManagementHome } from "@/components/library-management-home";
+import { Delist } from "@/components/delist";
 import Strm from "./strm";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
@@ -71,7 +72,7 @@ export default function Maintenance() {
       const params = new URLSearchParams(route.params);
       for (const key of view === "unavailable" ? ["filter", "job"] : ["libraries", "ids", "filter", "job"]) params.delete(key);
       replaceParams(params);
-    }}>清除原筛选，重新选择目标</Button></Panel> : view === "center" ? <LibraryManagementHome /> : view === "metadata" ? <MetadataFallback /> : view === "strm" ? <Strm key={scope} /> :
+    }}>清除原筛选，重新选择目标</Button></Panel> : view === "center" ? <LibraryManagementHome /> : view === "delist" ? <Delist /> : view === "metadata" ? <MetadataFallback /> : view === "strm" ? <Strm key={scope} /> :
       <MaintenanceWorkspace key={`${scope}:${view === "differences"}`} view={view} />}
   </div>;
 }

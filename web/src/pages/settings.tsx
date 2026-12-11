@@ -32,6 +32,8 @@ const GROUPS: { id: string; title: string; keys: string[]; note?: ReactNode }[] 
       </>
     ),
   },
+  { id: "delist", title: "失效下架", keys: ["delist_auto", "delist_min_failures", "delist_min_hours"],
+    note: <>候选、复核记录和黑名单在 <button className="text-accent underline" onClick={() => navigate("maintenance", { tab: "delist" })}>媒体库管理 → 失效下架</button>。</> },
   { id: "select", title: "选源偏好", keys: ["subtitle_priority", "subtitle_fallback", "edition_fallback", "quality_first", "quality_max", "quality_unknown", "prefer_direct", "play_discover"] },
   { id: "quality", title: "画质与多画质版本", keys: ["variant_mode", "version_min_height", "quality_capture", "quality_concurrency", "quality_pending"] },
   { id: "timeouts", title: "播放时限", keys: ["resolve_timeout", "resolve_attempt_timeout"],
@@ -48,6 +50,7 @@ const CATEGORIES = [["fetch", "抓取"], ["output", "输出"], ["playback", "播
 const LABELS: Record<string, string> = {
   play_history_enabled:"记录播放交付",play_history_days:"播放记录保留天数",play_history_max_entries:"播放记录最大条数",play_history_pending:"播放记录待写入容量",
   play_remote: "按外部客户端处理普通播放",
+  delist_auto: "失效自动下架", delist_min_failures: "失效判定失败次数", delist_min_hours: "失效复核间隔（小时）",
   play_connections: "播放解析连接额度", background_connections: "后台抓取连接额度",
   hls_connections: "HLS 中转连接额度", file_connections: "文件中转连接额度",
   preflight_connections: "起播预检连接额度", speed_connections: "线路测速连接额度",

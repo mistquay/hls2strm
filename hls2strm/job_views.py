@@ -26,7 +26,7 @@ async def remaining_tasks(db, jobs, *, cached=False):
 
 
 def remaining_text(engine, groups):
-    names = {"list": "列表抓取", "detail": "详情", "probe": "补源", "cover": "封面", "quality": "画质探测", "prefix_list": "前缀列表", "prefix_detail": "前缀详情"}
+    names = {"list": "列表抓取", "detail": "详情", "probe": "补源", "cover": "封面", "quality": "画质探测", "prefix_list": "前缀列表", "prefix_detail": "前缀详情", "delist_check": "失效复核"}
     parts = []
     now = time.time()
     for group in groups:

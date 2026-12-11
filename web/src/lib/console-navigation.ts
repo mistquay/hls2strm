@@ -12,6 +12,6 @@ export function subscriptionRoute(page: string, params: URLSearchParams) {
 export function settingsCategory(group: string) {
   if (["sites", "fetch", "tasks"].includes(group)) return "fetch";
   if (["output", "external"].includes(group)) return "output";
-  if (["play", "select", "quality", "gateway", "play-history"].includes(group)) return "playback";
+  if (["play", "select", "quality", "gateway", "play-history", "delist"].includes(group)) return "playback";
   return "advanced";
 }

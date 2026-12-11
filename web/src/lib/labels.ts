@@ -45,6 +45,8 @@ export const KIND_NAMES: Record<string, string> = {
   library_remove: "移出输出库",
   source_remove: "删除源",
   source_restore: "恢复删掉的源",
+  delist: "失效复核与下架",
+  delist_check: "失效复核",
 };
 export const kindName = (k: string) => KIND_NAMES[k] || k;
 

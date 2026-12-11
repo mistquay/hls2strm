@@ -1,7 +1,7 @@
 // Shared navigation and operation semantics; keep this catalog aligned with the backend.
 export const managementTabs = [
   ["center", "操作指南"], ["assets", "盘点与资料"], ["differences", "手动删除后"],
-  ["cleanup", "清理文件"], ["unavailable", "无可用源归档"],
+  ["cleanup", "清理文件"], ["unavailable", "无可用源归档"], ["delist", "失效下架"],
   ["metadata", "补全资料"], ["strm", "导入 STRM / 改前缀"],
   ["space", "空间"], ["history", "记录与恢复"],
 ] as const;
@@ -9,7 +9,7 @@ export type ManagementView = typeof managementTabs[number][0];
 export const managementToolGroups = [
   { label: "盘点与定位", views: ["assets", "space"] },
   { label: "修复与补全", views: ["metadata", "strm"] },
-  { label: "清理与恢复", views: ["differences", "cleanup", "unavailable", "history"] },
+  { label: "清理与恢复", views: ["differences", "cleanup", "unavailable", "delist", "history"] },
 ] as const satisfies readonly { label: string; views: readonly ManagementView[] }[];
 
 export function managementView(params: URLSearchParams): ManagementView {
@@ -67,7 +67,7 @@ export function managementLibraryIds(params: URLSearchParams): number[] {
 }
 
 export const operationGroups = { inspect: "盘点与定位", organize: "修复与补全", clean: "清理与恢复" } as const;
-export type OperationId = "scan" | "locate" | "verify" | "reconcile" | "rewrite" | "reclassify" | "adopt" | "prefix" | "metadata" | "resources" | "remove" | "orphans" | "archive" | "history" | "delete-library";
+export type OperationId = "scan" | "locate" | "verify" | "reconcile" | "rewrite" | "reclassify" | "adopt" | "prefix" | "metadata" | "resources" | "remove" | "orphans" | "archive" | "delist" | "history" | "delete-library";
 export interface LibraryOperation {
   id: OperationId; group: keyof typeof operationGroups; title: string; alias: string;
   when: string; impacts: string[]; effects: string; boundary: string;
@@ -120,6 +120,10 @@ export const libraryOperations: LibraryOperation[] = [
     when: "外部整理目录只剩 NFO/图片，主 STRM 已经不在。", impacts: ["移动整个残留目录", "0 天可能永久删除"],
     effects: "先只读生成清单，再从任务详情确认。仅处理符合原有保护条件、近期没有变动的残留目录，移入该库回收区。",
     boundary: "不是删库内仍有 STRM 的影片。不要用它清理外部刮削进行中的目录；按现有回收保留天数执行。", button: "生成残留检查清单" },
+  { id: "delist", group: "clean", title: "源全部失效的版本下架拉黑", alias: "失效下架", danger: true,
+    when: "某个版本（如 -U 破解版）自己的源都失效，播放总是卡住失败。", impacts: ["刮削目录进回收区", "拉黑不再收录"],
+    effects: "列出候选和每部会删的路径；确认后联网复核两次（相隔复核间隔），仍不能播、其他站也找不到同版本才删 strm、把刮削目录移进回收区并拉黑。",
+    boundary: "只看本版本自己的源；被拦截、整站故障等不确定结果不算失效。移出黑名单会写回收件目录重新刮削。", button: "查看候选与黑名单", view: "delist" },
   { id: "archive", group: "clean", title: "把无可用源影片移出媒体库", alias: "无可用源 / 清退残留归档", danger: true,
     when: "源已删除、停用或无支持线路，想把对应文件移到库外保存。", impacts: ["移到库外归档", "停止所选库收录"],
     effects: "直接核查外部目录和收件目录，确认后归档独占目录的 STRM、NFO、图片等。归档不自动过期，不等于释放空间。",

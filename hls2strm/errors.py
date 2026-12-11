@@ -31,3 +31,13 @@ class VideoGone(ParseError):
 
 class RelayAborted(Exception):
     """中转传到一半上游断开：已经记过一行日志，抛出去只为让 uvicorn 断开连接（播放器会重试），不用再打 traceback。"""
+
+
+class Deferred(Exception):
+    """子任务暂时不能下结论（比如失效复核要隔一段时间再查一次）：放回队列，到 until（时间戳）再执行。
+    count：算不算一次尝试（不确定的结果算，到「最多尝试次数」就放弃；计划内的等待不算）。"""
+
+    def __init__(self, message: str, until: float, *, count: bool = False) -> None:
+        super().__init__(message)
+        self.until = until
+        self.count = count
