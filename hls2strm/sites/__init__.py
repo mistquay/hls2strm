@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..codes import code_key, compatible, edition, numbered_prefix, spellings
-from ..errors import NotFound, VideoGone
+from ..errors import NotFound, Unplayable, VideoGone
 from .base import LineSpec, ListPage, Site, SourceDetail, SourceItem, Stream, StreamTraits
 from .av123 import AV123Site
 from .jable import JableSite
@@ -54,6 +54,9 @@ async def find_by_code(site: Site, sf, code: str, uncensored: bool = False, prio
             d = await site.fetch_detail(sf, key, priority=priority)
         except (NotFound, VideoGone) as e:
             notes.append(f"{site.detail_path(key)} {'已下架' if isinstance(e, VideoGone) else '不存在'}")
+            continue
+        except Unplayable as e:  # 有这部但播不了（分集、没有能用的线路）：这个地址不算，接着试下一个
+            notes.append(f"{site.detail_path(key)} 播不了：{e}")
             continue
         if not compatible(code_key(d.code, d.maker), ck):
             notes.append(f"{site.detail_path(key)} 是 {d.code}")

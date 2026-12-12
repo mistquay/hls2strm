@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlspli
 from selectolax.lexbor import LexborHTMLParser
 
 from ..codes import code_key
-from ..errors import FetchError, NotFound, ParseError, VideoGone
+from ..errors import FetchError, NotFound, ParseError, Unplayable, VideoGone
 from ..parser import parse_duration
 from .base import LineSpec, ListPage, Site, SourceDetail, SourceItem, StreamTraits
 from .hosts import HostStream
@@ -210,7 +210,7 @@ class AV123Site(Site):
         if not eps:
             raise VideoGone("影片没有可播放的源（页面提示 No playable source）")
         if len(eps) > 1:
-            raise ParseError(f"分成 {len(eps)} 集，拼不成一个流")
+            raise Unplayable(f"分成 {len(eps)} 集，拼不成一个流")
         doc = LexborHTMLParser(html)
         base, uncensored = split_variant(key)
         code, release, duration = base.upper(), "", None

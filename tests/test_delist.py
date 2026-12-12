@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hls2strm.delist import apply_plan, plan_paths
-from hls2strm.errors import Deferred, FetchError, NotFound
+from hls2strm.errors import Deferred, FetchError, NotFound, Unplayable
 from hls2strm.observability import Metrics
 from hls2strm.play import Resolved, Resolver
 from hls2strm.sites import SITES, SourceDetail
@@ -507,6 +507,63 @@ def test_gone_sources_are_rechecked(make_store, boot, tmp_path):
             ok, dead, unsure = await engine.delister._verify_all(await db.get_video_by_id(u), set())
             assert ok and not dead
             assert (await db.get_sources(u))[0]["status"] == "active"  # 取到地址就复活
+        finally:
+            await engine.stop()
+    asyncio.run(run())
+
+
+def test_lookup_unplayable_is_no_source_but_network_error_is_unsure(make_store, boot, tmp_path, monkeypatch):
+    """自己的源都判死后到别站找同版本：站点有这部但结构上播不了（123av 分集、javmost 没有能用的线路）算「这个站没有」，
+    照常走两次复核（第一次隔 24 小时）；网络错误、超时仍算不确定，一小时后再查。"""
+    async def run():
+        db, store, engine, normal, u, other, crack, mdc = await setup(make_store, boot, tmp_path)
+        try:
+            d = engine.delister
+
+            async def dead(v, src):
+                return "dead", f"{src['key']}：模拟取不到"
+            monkeypatch.setattr(d, "verify_source", dead)
+            errors = {"123av": Unplayable("分成 2 集，拼不成一个流"),
+                      "javmost": Unplayable("详情页没有可用的播放线路（没有服务器，或者都分成了多段）")}
+
+            async def fetch_detail_for(name):
+                async def fetch_detail(sf, key, priority=False):
+                    raise errors.get(name) or NotFound(key)
+                return fetch_detail
+
+            async def no_hits(sf, code, uncensored=False, priority=False):
+                return [], ""
+            for name, site in SITES.items():
+                monkeypatch.setattr(site, "fetch_detail", await fetch_detail_for(name))
+                if site.lookup_verified:
+                    monkeypatch.setattr(site, "lookup", no_hits)
+            await store.update({"sites": {"123av": {"enabled": True}, "javmost": {"enabled": True}}})
+            await db._write("INSERT INTO delistings(video_id,state,created_at) VALUES(?,'checking',0)", (u,))
+
+            # 结构性的「播不了」：不是不确定，第一次复核失败，隔 24 小时再查（不算一次尝试）
+            with pytest.raises(Deferred) as e:
+                await d.do_check({"id": 0}, {"target": str(u), "attempts": 1})
+            assert not e.value.count and e.value.until > time.time() + 23 * 3600
+            row = await db._one("SELECT * FROM delistings WHERE video_id=?", (u,))
+            ev = json.loads(row["evidence"])
+            assert row["state"] == "checking" and row["checks"] == 1 and ev["unsure"] == [], ev
+            assert "123AV 没有" in ev["lookup"] and "JAVMost 没有" in ev["lookup"], ev
+
+            # 第 5 次也照样判死，不会因「多次不确定」被保留；隔够 24 小时第二次复核就下架
+            await db._write("UPDATE delistings SET first_failed_at=? WHERE video_id=?", (int(time.time()) - 25 * 3600, u))
+            assert (await d.do_check({"id": 0}, {"target": str(u), "attempts": 5}))["delisted"] == 1
+            assert await db.is_delisted(u)
+
+            # 暂时性错误（网络超时）：仍算不确定，一小时后再查
+            errors["123av"] = FetchError("连接超时")
+            await fail(db, other, 3)
+            await db._write("INSERT INTO delistings(video_id,state,created_at) VALUES(?,'checking',0)", (other,))
+            with pytest.raises(Deferred) as e:
+                await d.do_check({"id": 0}, {"target": str(other), "attempts": 1})
+            assert e.value.count and time.time() + 3000 < e.value.until < time.time() + 7200
+            ev = json.loads((await db._one("SELECT evidence FROM delistings WHERE video_id=?", (other,)))["evidence"])
+            assert any("123AV" in x and "连接超时" in x for x in ev["unsure"]), ev
+            assert not await db.is_delisted(other)
         finally:
             await engine.stop()
     asyncio.run(run())

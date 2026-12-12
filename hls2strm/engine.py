@@ -34,7 +34,7 @@ from .file_changes import guarded
 from .codes import edition, work_slug
 from .config import BootConfig, Settings, SettingsStore, check_path_template
 from .db import DEFAULT_LIBRARY_ID, Database
-from .errors import Deferred
+from .errors import Deferred, Unplayable
 from .fetcher import Blocked, FetchError, Fetcher, NotFound
 from .observability import Metrics
 from .job_history import capture_task_logs
@@ -934,7 +934,7 @@ class Engine:
                 continue
             try:
                 ad = await site.fetch_detail(sf, alt)
-            except (NotFound, VideoGone):
+            except (NotFound, VideoGone, Unplayable):  # 中字版分集或没有能用的线路：不加
                 continue
             await self.db.upsert_detail(site.name, ad, v["slug"], self._rank, video_id=video_id)
             added.append(ad.key)

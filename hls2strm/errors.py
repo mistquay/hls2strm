@@ -29,6 +29,12 @@ class VideoGone(ParseError):
     """影片已下架：站点返回 200 但只是兜底页，没有播放器。"""
 
 
+class Unplayable(ParseError):
+    """站点上有这部片，但结构上播不了（分成多集拼不成一个流、没有一条能用的线路），重试也一样。
+    按番号找替代源时当作「这个站没有可用源」，不算查找失败（见 sites.find_by_code、失效复核）。
+    网络错误、超时、被拦截、页面改版认不出仍是 FetchError / Blocked / ParseError，算暂时性的。"""
+
+
 class RelayAborted(Exception):
     """中转传到一半上游断开：已经记过一行日志，抛出去只为让 uvicorn 断开连接（播放器会重试），不用再打 traceback。"""
 

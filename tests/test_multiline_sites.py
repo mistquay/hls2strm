@@ -7,7 +7,7 @@ import pytest
 
 from hls2strm.api import _parse_videos
 from hls2strm.config import Settings
-from hls2strm.errors import NotFound, ParseError, VideoGone
+from hls2strm.errors import NotFound, ParseError, Unplayable, VideoGone
 from hls2strm.play import Resolved, _upstream, rewrite_playlist
 from hls2strm.sites import SITES, find_by_code
 from hls2strm.sites.hosts import detect, resolve_embed
@@ -158,7 +158,7 @@ def test_av123_pages():
         AV.parse_detail(with_episodes("[]"), "x")
     q, sl = "\\" + "u0022", "\\" * 3 + "/"  # 页面里 JSON 套在 JS 字符串里：引号写成 Unicode 转义，斜杠写成三个反斜杠加斜杠
     ep = '{"number":%d,"name":"%d","url":"https:||a.site|e|X%d"}'.replace('"', q).replace("|", sl)
-    with pytest.raises(ParseError, match="2 集"):
+    with pytest.raises(Unplayable, match="2 集"):
         AV.parse_detail(with_episodes(f"[{ep % (1, 1, 1)},{ep % (2, 2, 2)}]"), "x")
     with pytest.raises(ParseError):
         AV.parse_detail("<html><main><section class='moved'>We have moved to 123av.com</section></main></html>", "x")
@@ -208,3 +208,45 @@ def test_av123_line_and_relay():
     segs = [ln for ln in out.splitlines() if ln and not ln.startswith("#")]
     assert segs == ["../qc/MzAwLXYw.css.ts", "../qc/MzAwLXYx.svg.ts", "../qc/MzAwLXY4.vtt.ts"]
     assert _upstream(r, "qc/MzAwLXY4.vtt.ts") == root + "qc/MzAwLXY4.vtt"
+
+
+def test_structurally_unplayable_counts_as_not_on_site():
+    """站点有这部但结构上播不了（123av 分成多集、javmost 没有一条能用的线路）：抛 Unplayable（仍是 ParseError）；
+    按番号找替代源时这个地址不算，接着试下一个，最后算「这个站没有」，而不是查找失败。页面改版认不出仍是普通 ParseError。"""
+    from hls2strm.sites.javmost import _PART_RE
+
+    html = fixture("javmost_detail_new.html")
+    no_lines = _PART_RE.sub("", html)
+    with pytest.raises(Unplayable, match="没有可用的播放线路"):
+        MOST.parse_detail(no_lines, "START-647")
+    with pytest.raises(ParseError) as e:
+        AV.parse_detail("<html><main><section class='moved'>We have moved</section></main></html>", "x")
+    assert not isinstance(e.value, Unplayable)
+
+    class Pages(FakeSiteFetcher):
+        async def get_page(self, path, *, priority=False):
+            if path not in self.pages:
+                raise NotFound(path)
+            return await super().get_page(path, priority=priority)
+
+    av = fixture("av123_detail.html")
+    q, sl = "\\" + "u0022", "\\" * 3 + "/"
+    ep = '{"number":%d,"name":"%d","url":"https:||a.site|e|X%d"}'.replace('"', q).replace("|", sl)
+    two = re.sub(r"JSON\.parse\('.*?'\)", lambda m: f"JSON.parse('[{ep % (1, 1, 1)},{ep % (2, 2, 2)}]')", av, count=1)
+    notes: list[str] = []
+    sf = Pages({"/cn/v/abf-392-uncensored-leaked": two}, FakeHttp({}))
+    assert asyncio.run(find_by_code(AV, sf, "ABF-392", uncensored=True, notes=notes)) == []
+    assert any("播不了：分成 2 集" in n for n in notes), notes
+
+    # 有几个候选地址时：第一个播不了，接着试下一个
+    from hls2strm.sites import SourceDetail
+
+    async def fetch_detail(sf, key, priority=False):
+        if key == "k1":
+            raise Unplayable("详情页没有可用的播放线路")
+        return SourceDetail(key=key, code="START-647", title="x")
+    stub = SimpleNamespace(lookup_verified=False, key_candidates=lambda *a: ["k1", "k2"],
+                           detail_path=lambda key: f"/{key}/", fetch_detail=fetch_detail)
+    notes = []
+    found = asyncio.run(find_by_code(stub, None, "START-647", notes=notes))
+    assert [d.key for d in found] == ["k2"] and notes == ["/k1/ 播不了：详情页没有可用的播放线路"]

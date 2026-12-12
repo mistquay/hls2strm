@@ -25,7 +25,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 from selectolax.lexbor import LexborHTMLParser
 
 from ..codes import code_key
-from ..errors import FetchError, ParseError
+from ..errors import FetchError, ParseError, Unplayable
 from .base import LineSpec, ListPage, Site, SourceDetail, SourceItem, StreamTraits
 from .hosts import HostStream, resolve_embed
 
@@ -205,7 +205,7 @@ class JavMostSite(Site):
             lines.append((name, json.dumps({"api": api.group(1) if api else "ri3123o235r/", "group": group,
                                             "c": [c1, c2, c3], "value": value.group(1) if value else ""})))
         if not lines:
-            raise ParseError("详情页没有可用的播放线路（没有服务器，或者都分成了多段）")
+            raise Unplayable("详情页没有可用的播放线路（没有服务器，或者都分成了多段）")
         minutes = _TIME_RE.search(text)
         release = _RELEASE_RE.search(text)
         return SourceDetail(
